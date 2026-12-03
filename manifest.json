@@ -1,0 +1,18 @@
+{
+  "id": "./",
+  "name": "Плеер — музыка с YouTube, EQ и скорость",
+  "short_name": "YouTube EQ",
+  "description": "Поиск музыки на YouTube, плейлисты, эквалайзер, скорость и фоновое воспроизведение. Работает на iPhone и без компьютера.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "background_color": "#0d0e11",
+  "theme_color": "#0e0f12",
+  "orientation": "any",
+  "lang": "ru",
+  "icons": [
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

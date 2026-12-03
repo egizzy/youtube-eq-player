@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0e0f12">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="YouTube EQ">
+  <meta name="format-detection" content="telephone=no">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Плеер для музыки с YouTube: поиск, плейлисты, эквалайзер, скорость и фоновое воспроизведение на iPhone. Работает без компьютера.">
+  <link rel="manifest" href="./manifest.json">
+  <link rel="apple-touch-icon" sizes="192x192" href="./icon-192.png">
+  <link rel="icon" href="./icon-192.png">
+  <title>Музыкальный плеер — поиск YouTube, EQ, скорость</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">♪</div>
+        <div>
+          <h1>Плеер</h1>
+          <p>YouTube · плейлисты · EQ · скорость</p>
+        </div>
+      </div>
+      <button id="helpBtn" class="icon-btn" type="button" aria-label="Как запустить">?</button>
+    </header>
+
+    <nav class="section-nav" aria-label="Разделы">
+      <button type="button" data-goto="searchCard">Поиск</button>
+      <button type="button" data-goto="playerCard">Плеер</button>
+      <button type="button" data-goto="libraryCard">Плейлисты</button>
+      <button type="button" data-goto="eqCard">EQ</button>
+    </nav>
+
+    <div id="installBanner" class="banner hidden">
+      <button id="installBtn" type="button">Установить на экран</button>
+      <button id="closeBanner" class="banner-close" type="button" aria-label="Закрыть">×</button>
+    </div>
+
+    <div id="helpBox" class="help-box hidden">
+      <strong>Как пользоваться</strong>
+      <ol>
+        <li>Введите артиста или трек и нажмите «Найти».</li>
+        <li>Нажмите ▶ у результата — трек сразу заиграет.</li>
+        <li>«+» добавляет трек в плейлист, «Добавить все» — в очередь.</li>
+      </ol>
+      <p id="helpMode" class="help-mode"></p>
+      <p><b>iPhone.</b> Откройте ссылку в Safari → «Поделиться» → «На домашний экран». Музыка продолжает играть при выключенном экране, а на экране блокировки появляются кнопки управления. В облачном режиме компьютер не нужен; при локальном запуске телефон должен быть в той же Wi-Fi.</p>
+      <p>На iPhone включён «Фоновый режим»: звук идёт напрямую, без Web Audio, поэтому эквалайзер в фоне недоступен — iOS приостанавливает Web Audio при блокировке. Скорость и перемотка работают, громкость регулируется кнопками iPhone. Если нужен эквалайзер, выключите «Фоновый режим» в плеере (но тогда экран лучше не блокировать).</p>
+      <p>Скорость меняет и высоту тона; после эквалайзера стоит лимитер от клиппинга. Интерфейс и настройки хранятся на устройстве.</p>
+      <p class="muted">Поиск и звук идут через сервер или публичное зеркало — в зависимости от того, как открыто приложение.</p>
+    </div>
+
+    <main>
+      <section id="searchCard" class="card search-card">
+        <div class="card-head">
+          <h2>Поиск музыки на YouTube</h2>
+          <span id="searchEngine" class="badge">подключение…</span>
+        </div>
+        <form id="searchForm" class="search-form">
+          <input id="searchInput" type="search" placeholder="Артист — трек" autocomplete="off" aria-label="Поисковый запрос">
+          <button type="submit">Найти</button>
+        </form>
+        <div id="searchStatus" class="search-status"></div>
+        <ul id="results" class="results"></ul>
+        <button id="queueAllBtn" class="text-btn wide hidden" type="button">Добавить все результаты в очередь ▶</button>
+      </section>
+
+      <section id="libraryCard" class="card library-card">
+        <div class="card-head">
+          <h2>Плейлисты</h2>
+          <button id="newPlaylistBtn" class="mini-btn" type="button">+ Новый</button>
+        </div>
+        <div id="playlistTabs" class="playlist-tabs"></div>
+        <div class="add-target">
+          <label for="addTarget">Результаты добавлять в:</label>
+          <select id="addTarget"></select>
+        </div>
+        <div class="library-toolbar">
+          <button id="playPlaylistBtn" class="mini-btn accent" type="button">▶ Слушать</button>
+          <button id="saveCurrentBtn" class="mini-btn" type="button">+ Текущий</button>
+          <button id="renamePlaylistBtn" class="mini-btn" type="button">Переименовать</button>
+          <button id="deletePlaylistBtn" class="mini-btn danger" type="button">Удалить</button>
+        </div>
+        <div id="playlistItems" class="playlist-items"></div>
+      </section>
+
+      <section class="card track-card">
+        <div class="track-info">
+          <div id="cover" class="cover">♪</div>
+          <div class="track-text">
+            <div id="trackName" class="track-name">Трек не загружен</div>
+            <div id="trackMeta" class="track-meta">Найдите трек выше или загрузите файл</div>
+          </div>
+          <span id="sourceBadge" class="source-badge"></span>
+        </div>
+        <label class="file-btn" for="fileInput">+ Файл с устройства</label>
+        <input id="fileInput" type="file" accept="audio/*" multiple hidden>
+        <ul id="playlist" class="queue-list hidden"></ul>
+      </section>
+
+      <section id="playerCard" class="card player-card">
+        <input id="seek" class="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Позиция в треке">
+        <div class="times">
+          <span id="curTime">0:00</span>
+          <span id="outTime" class="out-time">выход 0:00</span>
+          <span id="durTime">0:00</span>
+        </div>
+
+        <div class="transport">
+          <button id="prevBtn" class="icon-btn" type="button" aria-label="Предыдущий трек">⏮</button>
+          <button id="playBtn" class="play-btn" type="button" aria-label="Воспроизвести">▶</button>
+          <button id="nextBtn" class="icon-btn" type="button" aria-label="Следующий трек">⏭</button>
+        </div>
+
+        <div class="speed-presets" aria-label="Скорость">
+          <button type="button" data-speed="0.5">0.5×</button>
+          <button type="button" data-speed="1" class="active">1×</button>
+          <button type="button" data-speed="1.25">1.25×</button>
+          <button type="button" data-speed="1.5">1.5×</button>
+          <button type="button" data-speed="2">2×</button>
+        </div>
+
+        <div class="control-row">
+          <div class="control">
+            <div class="control-head">
+              <label for="speed">Скорость</label>
+              <span class="speed-edit"><input id="speedNumber" type="number" min="0.25" max="3" step="0.01" value="1" aria-label="Точное значение скорости">×</span>
+            </div>
+            <input id="speed" type="range" min="0.25" max="3" step="0.01" value="1">
+            <div class="control-foot"><span>0.25×</span><span>1×</span><span>3×</span></div>
+          </div>
+          <div class="control">
+            <div class="control-head"><label for="volume">Громкость</label><span id="volumeVal">100%</span></div>
+            <input id="volume" type="range" min="0" max="100" step="1" value="100">
+            <div class="control-foot"><span>0</span><span>50</span><span>100</span></div>
+          </div>
+        </div>
+
+        <div class="action-row">
+          <button id="resetSound" class="text-btn" type="button">Сбросить скорость</button>
+          <button id="stopBtn" class="text-btn" type="button">Стоп</button>
+        </div>
+
+        <label class="bg-mode" for="bgMode">
+          <input id="bgMode" type="checkbox">
+          <span class="bg-mode-text">
+            <b>Фоновый режим (без EQ)</b>
+            <small>Экран можно выключать. Эквалайзер в фоне недоступен: iOS приостанавливает Web Audio.</small>
+          </span>
+        </label>
+      </section>
+
+      <section id="eqCard" class="card eq-card">
+        <div class="eq-head">
+          <div>
+            <h2>Эквалайзер</h2>
+            <p id="eqSub" class="sub">10 полос · −12…+12 дБ · лимитер включён</p>
+          </div>
+          <div class="eq-selects">
+            <div class="preset-wrap">
+              <label for="bandCount">Полосы</label>
+              <select id="bandCount">
+                <option value="10">10</option>
+                <option value="15">15</option>
+                <option value="31">31</option>
+              </select>
+            </div>
+            <div class="preset-wrap">
+              <label for="preset">Пресет</label>
+              <select id="preset">
+                <option value="flat">Flat</option>
+                <option value="rock">Rock</option>
+                <option value="pop">Pop</option>
+                <option value="jazz">Jazz</option>
+                <option value="classical">Classical</option>
+                <option value="bass">Bass boost</option>
+                <option value="vocal">Vocal</option>
+                <option value="custom">Custom</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="eq-body">
+          <div id="eqBands" class="eq-bands"></div>
+        </div>
+
+        <p id="eqOffNote" class="eq-off-note hidden">Фоновый режим: эквалайзер отключён. Выключите его в плеере, если хотите применять EQ (экран при этом лучше не блокировать).</p>
+
+        <button id="resetEq" class="text-btn wide" type="button">Сбросить эквалайзер</button>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p>Пробел — play/pause, ←/→ — перемотка на 5 сек.</p>
+      <p class="muted">Используйте сервис только для личного прослушивания и соблюдайте авторские права.</p>
+    </footer>
+  </div>
+
+  <div id="miniPlayer" class="mini-player hidden" role="region" aria-label="Мини-плеер">
+    <button id="miniOpen" class="mini-open" type="button" aria-label="Открыть плеер">
+      <span id="miniCover" class="mini-cover">♪</span>
+      <span class="mini-text">
+        <span id="miniTitle" class="mini-title">Трек не загружен</span>
+        <span id="miniMeta" class="mini-meta"></span>
+      </span>
+    </button>
+    <button id="miniPlay" class="mini-play" type="button" aria-label="Воспроизвести">▶</button>
+    <button id="miniNext" class="mini-next" type="button" aria-label="Следующий трек">⏭</button>
+    <span class="mini-progress"><span id="miniBar"></span></span>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
