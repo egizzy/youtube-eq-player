@@ -1,4 +1,4 @@
-const CACHE = 'yt-eq-player-v20';
+const CACHE = 'yt-eq-player-v21';
 const ASSETS = [
   './',
   './index.html',

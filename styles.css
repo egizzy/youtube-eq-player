@@ -304,6 +304,9 @@ input[type="range"]::-moz-range-thumb {
   color: var(--text); font-size: 13px;
 }
 body.ios .bg-mode { display: flex; }
+/* Совместимость: старые версии app.js вешали класс bg-mode на body,
+   и правило .bg-mode { display: none } скрывало всю страницу на iPhone. */
+body.bg-mode { display: block; }
 .bg-mode input {
   width: 22px; height: 22px; margin: 1px 0 0; flex: 0 0 22px;
   accent-color: var(--accent);

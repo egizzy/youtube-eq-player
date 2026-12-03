@@ -407,7 +407,9 @@
     if (els.bgMode) els.bgMode.checked = on;
     if (els.eqCard) els.eqCard.classList.toggle('eq-off', on);
     if (els.eqOffNote) els.eqOffNote.classList.toggle('hidden', !on);
-    document.body.classList.toggle('bg-mode', on);
+    // Не 'bg-mode': этот класс есть у строки-переключателя, и правило
+    // .bg-mode { display: none } скрывало весь body на iPhone.
+    document.body.classList.toggle('bg-on', on);
     updateUI();
   }
 
