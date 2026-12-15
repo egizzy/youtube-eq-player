@@ -20,7 +20,9 @@
   };
 
   var STORE_KEY = 'pwa-eq-player-settings';
-  var PLAY_KEY = 'pwa-eq-player-playlists';
+  var HIST_KEY = 'pwa-eq-player-history';
+  var HOST_KEY = 'pwa-eq-player-hosts';
+  var HISTORY_MAX = 100;
 
   // iPhone/iPad: Web Audio приостанавливается, когда экран блокируется,
   // поэтому по умолчанию играем обычным <audio> (фон работает, EQ — нет).
@@ -31,10 +33,7 @@
   var els = {
     searchForm: $('searchForm'), searchInput: $('searchInput'), searchEngine: $('searchEngine'),
     searchStatus: $('searchStatus'), results: $('results'), queueAllBtn: $('queueAllBtn'),
-    newPlaylistBtn: $('newPlaylistBtn'), playlistTabs: $('playlistTabs'), addTarget: $('addTarget'),
-    playPlaylistBtn: $('playPlaylistBtn'), saveCurrentBtn: $('saveCurrentBtn'),
-    renamePlaylistBtn: $('renamePlaylistBtn'), deletePlaylistBtn: $('deletePlaylistBtn'),
-    playlistItems: $('playlistItems'),
+    historyItems: $('historyItems'), clearHistoryBtn: $('clearHistoryBtn'),
     fileInput: $('fileInput'), trackName: $('trackName'), trackMeta: $('trackMeta'),
     cover: $('cover'), sourceBadge: $('sourceBadge'), playlist: $('playlist'),
     seek: $('seek'), curTime: $('curTime'), durTime: $('durTime'), outTime: $('outTime'),
@@ -61,12 +60,14 @@
     bandCount: 10, bandFreqs: FREQ_SETS[10].slice(),
     eq: FREQ_SETS[10].map(function () { return 0; }),
     bandInputs: [], bandVals: [],
-    results: [], playlists: [], activePlaylistId: null,
+    results: [], history: [], hostHealth: {},
     restoring: true,
     ytPlayer: null, ytMode: false, ytReady: false, ytPoll: null,
     audio: null, audioNode: null, streamMode: false,
+    // idle | loading | buffering | playing | paused | error
+    streamState: 'idle', loadNote: '',
     bgMode: IS_IOS, lastPosState: 0,
-    cloud: false, cloudInst: ''
+    cloud: false, cloudInst: '', cloudSearchInst: ''
   };
 
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
@@ -88,12 +89,6 @@
   }
   function currentTrack() { return S.tracks[S.index] || null; }
   function currentBuffer() { var t = currentTrack(); return t ? t.buffer : null; }
-  function activePlaylist() {
-    for (var i = 0; i < S.playlists.length; i++) {
-      if (S.playlists[i].id === S.activePlaylistId) return S.playlists[i];
-    }
-    return S.playlists[0] || null;
-  }
   function setStatus(text) { els.searchStatus.textContent = text || ''; }
 
   // --- Облачный режим (без компьютера) ------------------------------------
@@ -174,6 +169,51 @@
     return [CLOUD_PRIMARY].concat(cloudExtras);
   }
 
+  // Гонка запросов к зеркалам: первый запрос уходит сразу, остальные —
+  // через hedge мс или мгновенно после ошибки предыдущего. Побеждает первый
+  // успешный ответ; так поиск не ждёт по 9 секунд каждое мёртвое зеркало.
+  function raceJson(candidates, opts) {
+    return new Promise(function (resolve) {
+      var queue = candidates.slice();
+      var active = 0, done = false, hedgeTimer = null;
+      function stop() {
+        done = true;
+        if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
+      }
+      function schedule() {
+        if (done || !queue.length) return;
+        hedgeTimer = setTimeout(function () {
+          hedgeTimer = null;
+          launch();
+          schedule();
+        }, opts.hedge);
+      }
+      function maybeEmpty() {
+        if (done) return;
+        if (!queue.length && active === 0) { stop(); resolve(null); }
+      }
+      function launch() {
+        if (done || !queue.length) return;
+        var c = queue.shift();
+        active++;
+        fetchJson(c.url, opts.timeout).then(function (j) {
+          active--;
+          if (done) return;
+          if (j && opts.accept(j)) { stop(); resolve({ inst: c.inst, data: j }); return; }
+          launch();
+          maybeEmpty();
+        }, function () {
+          active--;
+          if (done) return;
+          launch();
+          maybeEmpty();
+        });
+      }
+      launch();
+      schedule();
+    });
+  }
+
   function extractVideoIdClient(q) {
     q = String(q || '').trim();
     if (/^[A-Za-z0-9_-]{11}$/.test(q)) return q;
@@ -196,17 +236,23 @@
   function cloudStreamCandidates(id, inst) {
     inst = String(inst || S.cloudInst || CLOUD_PRIMARY).replace(/\/+$/, '');
     var q = '?id=' + encodeURIComponent(id) + '&itag=140&local=true';
-    if (/^https:\/\/yt(?:-comp\d+)?\.chocolatemoo53\.com$/i.test(inst)) {
-      var m = /^https:\/\/yt-comp(\d+)\./i.exec(inst);
-      var start = m ? (Number(m[1]) - 1) % CLOUD_COMPANIONS.length : 0;
-      var out = [];
-      for (var i = 0; i < CLOUD_COMPANIONS.length; i++) {
-        out.push(CLOUD_COMPANIONS[(start + i) % CLOUD_COMPANIONS.length] +
-          '/companion/latest_version' + q);
-      }
-      return out;
+    var out = [];
+    var start = 0;
+    var m = /^https:\/\/yt(?:-comp(\d+))?\.chocolatemoo53\.com$/i.exec(inst);
+    if (m) {
+      start = m[1] ? (Number(m[1]) - 1) % CLOUD_COMPANIONS.length : 0;
+    } else {
+      // Трек пришёл с другого Invidious-инстанса: сначала пробуем его,
+      // а companion-хосты оставляем запасными (они отдают CORS и Range).
+      if (/^https?:\/\//i.test(inst)) out.push(inst + '/latest_version' + q);
     }
-    return [inst + '/latest_version' + q];
+    for (var i = 0; i < CLOUD_COMPANIONS.length; i++) {
+      var host = CLOUD_COMPANIONS[(start + i) % CLOUD_COMPANIONS.length];
+      if (out.indexOf(host + '/companion/latest_version' + q) < 0) {
+        out.push(host + '/companion/latest_version' + q);
+      }
+    }
+    return out;
   }
 
   function cloudStreamUrl(id, inst) {
@@ -227,36 +273,44 @@
   }
 
   async function cloudVideoInfo(id) {
-    var tried = {}, attempts = 0;
-    async function tryList(list) {
-      for (var i = 0; i < list.length && attempts < 4; i++) {
-        var inst = list[i];
-        if (tried[inst]) continue;
-        tried[inst] = 1;
-        attempts++;
-        try {
-          var d = await fetchJson(inst + '/api/v1/videos/' + encodeURIComponent(id), 9000);
-          if (!d || d.error) continue;
-          return {
-            id: id,
-            title: d.title || '',
-            channel: d.author || '',
-            durationSec: Number(d.lengthSeconds) || 0,
-            views: Number(d.viewCount) || 0,
-            thumbnail: 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg',
-            url: 'https://www.youtube.com/watch?v=' + id,
-            region: inst
-          };
-        } catch (e) {}
-      }
-      return null;
+    function build(inst) {
+      return {
+        url: inst + '/api/v1/videos/' + encodeURIComponent(id),
+        inst: inst
+      };
     }
-    var out = await tryList(cloudCandidates());
-    if (!out && !cloudExtras.length) {
+    var order = [];
+    if (S.cloudSearchInst) order.push(S.cloudSearchInst);
+    cloudCandidates().forEach(function (inst) {
+      if (order.indexOf(inst) < 0) order.push(inst);
+    });
+    var res = await raceJson(order.map(build), {
+      timeout: 6500,
+      hedge: 1500,
+      accept: function (d) { return d && !d.error && (d.title || d.lengthSeconds); }
+    });
+    if (!res && !cloudExtras.length) {
       await loadCloudExtras();
-      out = await tryList(cloudCandidates());
+      var more = cloudCandidates().filter(function (inst) { return order.indexOf(inst) < 0; });
+      if (more.length) {
+        res = await raceJson(more.map(build), {
+          timeout: 6000, hedge: 1500,
+          accept: function (d) { return d && !d.error && (d.title || d.lengthSeconds); }
+        });
+      }
     }
-    return out;
+    var d = res && res.data;
+    if (!d) return null;
+    return {
+      id: id,
+      title: d.title || '',
+      channel: d.author || '',
+      durationSec: Number(d.lengthSeconds) || 0,
+      views: Number(d.viewCount) || 0,
+      thumbnail: 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg',
+      url: 'https://www.youtube.com/watch?v=' + id,
+      region: res.inst
+    };
   }
 
   async function cloudSearch(query, limit) {
@@ -267,34 +321,50 @@
       return { items: info ? [info] : [], total: info ? 1 : 0, engine: 'облако · Invidious' };
     }
 
-    var tried = {}, attempts = 0;
-    async function tryList(list) {
-      for (var i = 0; i < list.length && attempts < 4; i++) {
-        var inst = list[i];
-        if (tried[inst]) continue;
-        tried[inst] = 1;
-        attempts++;
-        try {
-          var params = new URLSearchParams({ q: query, type: 'video' });
-          var j = await fetchJson(inst + '/api/v1/search?' + params.toString(), 9000);
-          if (!Array.isArray(j) || !j.length) continue;
-          var items = j.filter(function (v) { return v && v.videoId; })
-            .slice(0, limit)
-            .map(function (v) { return cloudItem(v, inst); });
-          if (!items.length) continue;
-          S.cloudInst = inst;
-          return { items: items, total: items.length, engine: 'облако · Invidious' };
-        } catch (e) {}
-      }
-      return null;
+    function accept(j) {
+      return Array.isArray(j) && j.some(function (v) { return v && v.videoId; });
+    }
+    function build(inst) {
+      var params = new URLSearchParams({ q: query, type: 'video' });
+      return { url: inst + '/api/v1/search?' + params.toString(), inst: inst };
+    }
+    function order(preferred) {
+      var list = preferred.slice();
+      cloudCandidates().forEach(function (inst) {
+        if (list.indexOf(inst) < 0) list.push(inst);
+      });
+      return list;
+    }
+    function result(res) {
+      var items = res.data.filter(function (v) { return v && v.videoId; })
+        .slice(0, limit)
+        .map(function (v) { return cloudItem(v, res.inst); });
+      if (!items.length) return null;
+      // Удачное зеркало запоминаем: следующие поиски идут к нему первыми.
+      S.cloudSearchInst = res.inst;
+      S.cloudInst = res.inst;
+      return { items: items, total: items.length, engine: 'облако · Invidious' };
     }
 
-    var out = await tryList(cloudCandidates());
-    if (!out && !cloudExtras.length) {
-      await loadCloudExtras();
-      out = await tryList(cloudCandidates());
-    }
+    var preferred = [];
+    if (S.cloudSearchInst) preferred.push(S.cloudSearchInst);
+    var res = await raceJson(order(preferred).map(build), {
+      timeout: 7000, hedge: 1500, accept: accept
+    });
+    var out = res ? result(res) : null;
     if (out) return out;
+
+    if (!cloudExtras.length) {
+      await loadCloudExtras();
+      var rest = cloudExtras.slice();
+      if (rest.length) {
+        var res2 = await raceJson(rest.map(build), {
+          timeout: 6000, hedge: 1200, accept: accept
+        });
+        out = res2 ? result(res2) : null;
+        if (out) return out;
+      }
+    }
     throw new Error('Поиск временно недоступен. Попробуйте ещё раз.');
   }
 
@@ -346,12 +416,18 @@
     var YT = window.YT;
     if (!YT || !YT.PlayerState) return;
     if (e.data === YT.PlayerState.PLAYING) {
+      S.streamState = 'playing';
       S.playing = true;
+      recordHistoryFromTrack(currentTrack());
+      applyTrackMeta();
       clearInterval(S.ytPoll);
       S.ytPoll = setInterval(updateUI, 250);
       updateUI(); updateMediaSession();
+    } else if (e.data === YT.PlayerState.BUFFERING) {
+      if (S.streamState === 'playing') { S.streamState = 'buffering'; applyTrackMeta(); updateUI(); }
     } else if (e.data === YT.PlayerState.PAUSED) {
-      S.playing = false; clearInterval(S.ytPoll); updateUI(); updateMediaSession();
+      S.playing = false; S.streamState = 'paused'; applyTrackMeta();
+      clearInterval(S.ytPoll); updateUI(); updateMediaSession();
     } else if (e.data === YT.PlayerState.ENDED) {
       S.playing = false; clearInterval(S.ytPoll); finishTrack();
     }
@@ -359,7 +435,10 @@
 
   function onYouTubeError() {
     if (S.ytMode) {
+      S.streamState = 'error';
+      S.playing = false;
       showError('Этот ролик заблокирован YouTube в вашем регионе. Включите системный VPN и нажмите play снова.');
+      updateUI();
     }
   }
 
@@ -374,12 +453,17 @@
     var p = await ensureYouTubePlayer();
     if (!p || !S.ytReady) throw new Error('YouTube IFrame API недоступен');
     S.ytMode = true;
+    S.streamMode = false;
+    S.streamState = 'loading';
+    S.loadNote = '';
+    applyTrackMeta();
     p.loadVideoById({ videoId: track.youtube.id, startSeconds: S.offset || 0 });
     try { p.setPlaybackRate(S.speed); } catch (e) {}
     try { p.setVolume(Math.round(S.volume * 100)); } catch (e) {}
   }
   function showError(text) {
     els.trackMeta.textContent = text;
+    els.trackMeta.classList.remove('loading');
     els.trackMeta.classList.add('error');
   }
 
@@ -394,7 +478,11 @@
       navigator.audioSession.addEventListener('statechange', function () {
         var st = navigator.audioSession.state;
         if (st === 'interrupted') {
-          if (S.audio) { S.playing = false; updateUI(); updateMediaSession(); }
+          if (S.audio) {
+            S.playing = false;
+            if (S.streamMode) { S.streamState = 'paused'; applyTrackMeta(); }
+            updateUI(); updateMediaSession();
+          }
         } else if (st === 'active' && S.ctx && S.ctx.state !== 'running') {
           S.ctx.resume().catch(function () {});
         }
@@ -432,6 +520,7 @@
       S.audio = null;
       S.audioNode = null;
       S.streamMode = false;
+      S.streamState = 'idle';
       S.offset = pos;
       renderTrackInfo();
       updateUI();
@@ -444,6 +533,7 @@
     S.audio = null;
     S.audioNode = null;
     S.streamMode = false;
+    S.streamState = 'idle';
     S.offset = pos;
     S.playing = false;
     renderTrackInfo();
@@ -592,12 +682,27 @@
     a.addEventListener('playing', function () {
       if (S.audio !== a || !S.streamMode) return;
       S.playing = true;
+      S.streamState = 'playing';
+      S.loadNote = '';
+      recordHistoryFromTrack(currentTrack());
+      applyTrackMeta();
       updateUI(); updateMediaSession();
+    });
+    a.addEventListener('waiting', function () {
+      if (S.audio !== a || !S.streamMode || S.starting) return;
+      if (S.streamState === 'playing') {
+        S.streamState = 'buffering';
+        applyTrackMeta(); updateUI();
+      }
     });
     a.addEventListener('pause', function () {
       if (S.audio !== a || !S.streamMode) return;
-      S.playing = false;
-      updateUI(); updateMediaSession();
+      if (S.streamState === 'playing' || S.streamState === 'buffering') {
+        S.playing = false;
+        S.streamState = 'paused';
+        applyTrackMeta();
+        updateUI(); updateMediaSession();
+      }
     });
     a.addEventListener('ended', function () {
       if (S.audio !== a || !S.streamMode) return;
@@ -611,13 +716,18 @@
       var t = currentTrack();
       if (t && t.youtube && isFinite(a.duration) && a.duration > 0) {
         t.youtube.durationSec = Math.round(a.duration);
-        renderTrackInfo(); updateUI();
+        if (S.streamState !== 'loading') applyTrackMeta();
+        updateUI();
       }
     });
     a.addEventListener('error', function () {
       if (S.audio !== a || !S.streamMode) return;
+      // Во время перебора зеркал ошибку обрабатывает startStreamPlayback.
+      if (S.starting) return;
+      if (S.streamState === 'error') return;
       S.playing = false;
-      showError('Не удалось воспроизвести поток: ' + (a.error ? a.error.message : 'ошибка сети'));
+      S.streamState = 'error';
+      showError('Поток прервался. Нажмите ▶, чтобы повторить.');
       updateUI();
     });
 
@@ -629,25 +739,12 @@
     S.streamMode = false;
     if (S.audio) {
       try { S.audio.pause(); } catch (e) {}
-      try { S.audio.removeAttribute('src'); S.audio.load(); } catch (e) {}
-      try { delete S.audio.dataset.videoId; } catch (e) {}
+      // Не вызываем load() с пустым src: часть браузеров (в т.ч. Safari)
+      // шлёт после этого событие error, и оно ломает следующую загрузку.
     }
-  }
-
-  function waitForPlayback(a, timeoutMs) {
-    return new Promise(function (resolve, reject) {
-      var done = false;
-      function cleanup() {
-        a.removeEventListener('playing', ok);
-        a.removeEventListener('error', bad);
-        clearTimeout(timer);
-      }
-      function ok() { if (!done) { done = true; cleanup(); resolve(); } }
-      function bad() { if (!done) { done = true; cleanup(); reject(new Error('поток недоступен')); } }
-      var timer = setTimeout(function () { if (!done) { done = true; cleanup(); resolve(); } }, timeoutMs);
-      a.addEventListener('playing', ok);
-      a.addEventListener('error', bad);
-    });
+    S.streamState = 'idle';
+    S.loadNote = '';
+    if (currentTrack()) applyTrackMeta();
   }
 
   function setStreamRate(rate) {
@@ -658,6 +755,219 @@
     try { S.audio.mozPreservesPitch = false; } catch (e) {}
     try { S.audio.webkitPreservesPitch = false; } catch (e) {}
     try { S.audio.playbackRate = rate; } catch (e) {}
+  }
+
+  // --- Выбор и проверка зеркал -------------------------------------------
+
+  function delay(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function loadHostHealth() {
+    try {
+      var raw = localStorage.getItem(HOST_KEY);
+      if (!raw) return;
+      var d = JSON.parse(raw);
+      if (d && typeof d === 'object' && !Array.isArray(d)) S.hostHealth = d;
+    } catch (e) {}
+  }
+
+  function saveHostHealth() {
+    try {
+      var out = {};
+      Object.keys(S.hostHealth).forEach(function (k) {
+        var e = S.hostHealth[k];
+        if (!e) return;
+        out[k] = {
+          ok: Number(e.ok) || 0,
+          latency: Number(e.latency) || 0,
+          failAt: Number(e.failAt) || 0
+        };
+      });
+      localStorage.setItem(HOST_KEY, JSON.stringify(out));
+    } catch (e) {}
+  }
+
+  function cloudHostOf(url) {
+    var m = /^(https:\/\/[^/]+)\/(?:companion\/)?latest_version/i.exec(url || '');
+    return m ? m[1].toLowerCase() : null;
+  }
+
+  // Чем выше оценка, тем раньше пробуем хост: быстрые и надёжные — первыми,
+  // недавно упавшие — в конец (но не навсегда).
+  function hostPenalty(url) {
+    var h = cloudHostOf(url);
+    if (!h) return 0;
+    var e = S.hostHealth[h];
+    if (!e) return 0;
+    var p = 0;
+    var failAt = Number(e.failAt) || 0;
+    if (failAt && Date.now() - failAt < 3 * 60 * 1000) {
+      p -= 1000 - Math.min(999, (Date.now() - failAt) / 180);
+    }
+    if (Number(e.ok) > 0) p += 60;
+    var lat = Number(e.latency) || 0;
+    if (lat > 0) p -= Math.min(45, lat / 100);
+    return p;
+  }
+
+  function orderCloudUrls(urls) {
+    return urls.map(function (u, i) { return { u: u, i: i, p: hostPenalty(u) }; })
+      .sort(function (a, b) { return (b.p - a.p) || (a.i - b.i); })
+      .map(function (x) { return x.u; });
+  }
+
+  function markHostOk(url, ms) {
+    var h = cloudHostOf(url);
+    if (!h) return;
+    var e = S.hostHealth[h] || (S.hostHealth[h] = {});
+    e.ok = (Number(e.ok) || 0) + 1;
+    e.latency = Math.round(Number(e.latency) ? Number(e.latency) * 0.6 + ms * 0.4 : ms);
+    e.failAt = 0;
+    saveHostHealth();
+  }
+
+  function markHostFail(url) {
+    var h = cloudHostOf(url);
+    if (!h) return;
+    var e = S.hostHealth[h] || (S.hostHealth[h] = {});
+    e.failAt = Date.now();
+    saveHostHealth();
+  }
+
+  function probeHostUrl(url) {
+    return new Promise(function (resolve) {
+      var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      var t0 = Date.now();
+      var done = false;
+      function finish(res) { if (done) return; done = true; clearTimeout(timer); resolve(res); }
+      var timer = setTimeout(function () {
+        if (ctrl) { try { ctrl.abort(); } catch (e) {} }
+        finish(null);
+      }, 3500);
+      fetch(url, {
+        headers: { Range: 'bytes=0-127' },
+        cache: 'no-store',
+        signal: ctrl ? ctrl.signal : undefined
+      }).then(function (r) {
+        if (r.status === 200 || r.status === 206) finish({ ok: true, ms: Date.now() - t0 });
+        else finish({ ok: false });
+      }).catch(function () { finish({ ok: false }); });
+    });
+  }
+
+  // Заполняет target по мере ответов: pickNextUrl видит уже готовые результаты,
+  // не дожидаясь самых медленных хостов.
+  function probeCloudHosts(urls, target) {
+    var map = target || {};
+    return Promise.all(urls.map(function (u) {
+      return probeHostUrl(u).then(function (r) { if (r) map[u] = r; });
+    })).then(function () { return map; });
+  }
+
+  function pickNextUrl(pending, tried, probeMap) {
+    var left = pending.filter(function (u) { return !tried[u]; });
+    if (!left.length) return null;
+    if (probeMap && Object.keys(probeMap).length) {
+      var ok = [], unknown = [], bad = [];
+      left.forEach(function (u) {
+        var p = probeMap[u];
+        if (p && p.ok) ok.push(u);
+        else if (!p) unknown.push(u);
+        else bad.push(u);
+      });
+      ok.sort(function (a, b) { return (probeMap[a].ms || 99999) - (probeMap[b].ms || 99999); });
+      if (ok.length) return ok[0];
+      if (unknown.length) return unknown[0];
+      return bad[0];
+    }
+    return left[0];
+  }
+
+  var STREAM_START_TIMEOUT = 6000;
+  var STREAM_LOCAL_TIMEOUT = 9000;
+  var STREAM_RESUME_TIMEOUT = 3500;
+  var STREAM_TOTAL_BUDGET = 18000;
+
+  // Одна попытка запуска потока. Возвращает промис, который всегда
+  // разрешается статусом: playing | error | timeout | blocked | stale.
+  // play() вызывается синхронно — это важно для пользовательского жеста на iOS.
+  function startStreamAttempt(a, url, track, token, resume) {
+    var t0 = Date.now();
+    if (!resume) {
+      a.dataset.videoId = track.youtube.id;
+      a.dataset.streamUrl = url;
+      // Присвоение src само запускает загрузку. Вызов load() сразу после
+      // него прерывает play() (AbortError) — поэтому его здесь нет.
+      a.src = url;
+    }
+    setStreamRate(sourceRate());
+    a.volume = S.bgMode ? S.volume : 1;
+    if (S.offset > 0) {
+      try { a.currentTime = S.offset; } catch (e) {}
+    }
+
+    var done = false, resolveFn;
+    var promise = new Promise(function (resolve) { resolveFn = resolve; });
+    var limit = resume ? STREAM_RESUME_TIMEOUT
+      : (S.cloud ? STREAM_START_TIMEOUT : STREAM_LOCAL_TIMEOUT);
+    var timer = null;
+
+    function cleanup() {
+      clearTimeout(timer);
+      a.removeEventListener('playing', onPlaying);
+      a.removeEventListener('error', onErr);
+    }
+    function finish(status) {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolveFn({ status: status, ms: Date.now() - t0 });
+    }
+    function stale() { return token !== S.loadSeq; }
+    function onPlaying() { finish(stale() ? 'stale' : 'playing'); }
+    function onErr() { finish(stale() ? 'stale' : 'error'); }
+
+    a.addEventListener('playing', onPlaying);
+    a.addEventListener('error', onErr);
+    timer = setTimeout(function () {
+      if (done) return;
+      if (stale()) { finish('stale'); return; }
+      if (!a.paused && a.currentTime > 0.05) { finish('playing'); return; }
+      finish('timeout');
+    }, limit);
+
+    var played = null;
+    try { played = a.play(); } catch (e) { finish('error'); }
+    if (played && typeof played.then === 'function') {
+      played.then(function () {}, function (err) {
+        if (done) return;
+        if (stale()) { finish('stale'); return; }
+        var name = err && err.name;
+        if (name === 'NotAllowedError') { finish('blocked'); return; }
+        if (name === 'AbortError') {
+          // play() прерван сменой src — пробуем ещё раз, если элемент на паузе.
+          setTimeout(function () {
+            if (done) return;
+            if (stale()) { finish('stale'); return; }
+            if (!a.paused) return;
+            try {
+              var p2 = a.play();
+              if (p2 && typeof p2.then === 'function') {
+                p2.then(function () {}, function (e2) {
+                  if (done) return;
+                  if (e2 && e2.name === 'NotAllowedError') finish('blocked');
+                  else if (e2 && e2.name !== 'AbortError') finish('error');
+                });
+              }
+            } catch (e) { finish('error'); }
+          }, 60);
+          return;
+        }
+        finish('error');
+      });
+    }
+    return promise;
   }
 
   async function startStreamPlayback(track, token) {
@@ -671,10 +981,11 @@
       : ['/api/stream?id=' + encodeURIComponent(track.youtube.id)];
 
     var currentSrc = a.getAttribute('src') || '';
+    // Тот же трек уже загружен в элемент — продолжаем с места паузы,
+    // не перезагружая поток заново.
     var same = a.dataset.videoId === track.youtube.id && currentSrc &&
-      urls.indexOf(currentSrc) >= 0 && a.dataset.failedUrl !== currentSrc;
-
-    setStreamRate(sourceRate());
+      urls.indexOf(currentSrc) >= 0 && a.dataset.failedUrl !== currentSrc &&
+      a.readyState >= 1;
     // В режиме EQ громкостью управляет master-gain, в фоне — сам элемент.
     a.volume = S.bgMode ? S.volume : 1;
 
@@ -683,52 +994,67 @@
         try { a.currentTime = S.offset; } catch (e) {}
       }
       if (token !== S.loadSeq || currentTrack() !== track) return;
-      var startedSame = waitForPlayback(a, 45000);
-      var pSame = a.play();
-      if (pSame && pSame.catch) pSame.catch(function () {});
-      await startedSame;
-      if (token !== S.loadSeq || currentTrack() !== track) return;
-      S.playing = !a.paused;
-      return;
-    }
-
-    // Если предыдущая попытка упала, начинаем со следующего зеркала.
-    var startIdx = 0;
-    if (currentSrc) {
-      var at = urls.indexOf(currentSrc);
-      if (at >= 0) startIdx = at + (a.dataset.failedUrl === currentSrc ? 1 : 0);
-    }
-
-    var lastErr = null;
-    for (var i = 0; i < urls.length; i++) {
-      var url = urls[(startIdx + i) % urls.length];
-      a.dataset.videoId = track.youtube.id;
-      a.dataset.streamUrl = url;
-      a.src = url;
-      try { a.load(); } catch (e) {}
-      setStreamRate(sourceRate());
-      a.volume = S.bgMode ? S.volume : 1;
-      if (S.offset > 0) {
-        try { a.currentTime = S.offset; } catch (e) {}
-      }
-      if (token !== S.loadSeq || currentTrack() !== track) return;
-
-      try {
-        var started = waitForPlayback(a, 45000);
-        var p = a.play();
-        if (p && p.catch) p.catch(function () {});
-        await started;
-        if (token !== S.loadSeq || currentTrack() !== track) return;
-        delete a.dataset.failedUrl;
-        S.playing = !a.paused;
+      var r0 = await startStreamAttempt(a, currentSrc, track, token, true);
+      if (token !== S.loadSeq || currentTrack() !== track || r0.status === 'stale') return;
+      if (r0.status === 'playing') {
+        markHostOk(currentSrc, r0.ms);
         return;
-      } catch (e) {
-        lastErr = e;
-        a.dataset.failedUrl = url;
-        try { a.pause(); } catch (e2) {}
       }
+      if (r0.status === 'blocked') {
+        var be0 = new Error('autoplay blocked'); be0.code = 'blocked'; throw be0;
+      }
+      // Возобновить не вышло — перезагружаем трек с зеркал.
+      a.dataset.failedUrl = currentSrc;
+      markHostFail(currentSrc);
     }
-    throw lastErr || new Error('поток недоступен');
+
+    var pending = S.cloud ? orderCloudUrls(urls) : urls.slice();
+    var tried = {};
+    var probeMap = null;
+    var probePromise = null;
+    var deadline = Date.now() + STREAM_TOTAL_BUDGET;
+    var lastStatus = '';
+
+    for (var n = 0; n < pending.length; n++) {
+      if (token !== S.loadSeq || currentTrack() !== track) return;
+      if (Date.now() > deadline) break;
+
+      // После первой неудачи параллельно проверяем оставшиеся зеркала:
+      // следующей выбирается не «следующая по списку», а самая быстрая.
+      if (n > 0 && S.cloud && urls.length > 1) {
+        if (!probeMap) {
+          probeMap = {};
+          probePromise = probeCloudHosts(pending.filter(function (u) { return !tried[u]; }), probeMap);
+        }
+        if (probePromise) await Promise.race([probePromise, delay(1400)]);
+        if (token !== S.loadSeq || currentTrack() !== track) return;
+      }
+
+      var url = pickNextUrl(pending, tried, probeMap);
+      if (!url) break;
+      tried[url] = 1;
+
+      var res = await startStreamAttempt(a, url, track, token, false);
+      if (token !== S.loadSeq || currentTrack() !== track || res.status === 'stale') return;
+
+      if (res.status === 'playing') {
+        delete a.dataset.failedUrl;
+        markHostOk(url, res.ms);
+        return;
+      }
+      if (res.status === 'blocked') {
+        a.dataset.failedUrl = url;
+        var be = new Error('autoplay blocked'); be.code = 'blocked'; throw be;
+      }
+
+      lastStatus = res.status;
+      a.dataset.failedUrl = url;
+      markHostFail(url);
+      try { a.pause(); } catch (e) {}
+      if (Date.now() > deadline) break;
+    }
+
+    throw new Error(lastStatus === 'timeout' ? 'зеркала не ответили' : 'поток недоступен');
   }
 
 
@@ -820,8 +1146,10 @@
   async function playBuffer(track, ctx, token) {
     els.trackMeta.textContent = 'Декодирую файл…';
     els.trackMeta.classList.remove('error');
+    els.trackMeta.classList.add('loading');
     await ensureBuffer(track);
     if (token !== S.loadSeq || currentTrack() !== track || !track.buffer) return;
+    els.trackMeta.classList.remove('loading');
 
     if (S.offset >= track.buffer.duration - 0.02) S.offset = 0;
 
@@ -832,6 +1160,7 @@
     connectSource(src);
 
     S.playing = true;
+    S.streamState = 'playing';
     S.anchor = ctx.currentTime + 0.04;
     src.onended = function () {
       if (S.source === src && S.playing) finishTrack();
@@ -840,7 +1169,7 @@
   }
 
   async function play() {
-    if (S.starting || S.playing) return;
+    if (S.playing) return;
     var track = currentTrack();
     if (!track) { els.searchInput.focus(); return; }
     initAudioSession();
@@ -849,42 +1178,60 @@
     var ctx = needCtx ? initAudio() : null;
     if (needCtx && !ctx) return;
 
+    // Новый запуск отменяет предыдущий (например, если пользователь выбрал
+    // другой трек, пока предыдущий ещё грузился): старый токен устареет.
     S.starting = true;
     var token = ++S.loadSeq;
+    S.streamState = 'loading';
+    S.loadNote = '';
+    if (track.source === 'youtube') S.streamMode = true;
+    applyTrackMeta();
+    updateUI();
     try {
       if (ctx) {
         await ctx.resume().catch(function () {});
         if (S.master) S.master.gain.setTargetAtTime(S.volume, ctx.currentTime, 0.01);
       }
+      if (token !== S.loadSeq || currentTrack() !== track) return;
       stopYouTube();
       S.ytMode = false;
 
       if (track.source === 'youtube') {
-        els.trackMeta.textContent = 'Загружаю поток с YouTube…';
-        els.trackMeta.classList.remove('error');
         try {
           await startStreamPlayback(track, token);
         } catch (streamErr) {
           if (token !== S.loadSeq || currentTrack() !== track) return;
-          // Поток из региона не сработал — ищем доступную альтернативу.
-          els.trackMeta.textContent = 'Поток недоступен. Ищу доступную загрузку…';
+          if (streamErr && streamErr.code === 'blocked') throw streamErr;
+          // Поток не сработал — ищем доступную альтернативу.
+          S.loadNote = 'поток не отвечает, ищу другую загрузку…';
+          applyTrackMeta(); updateUI();
           var alt = null;
           try { alt = await findAlternative(track); } catch (e) {}
           if (token !== S.loadSeq || currentTrack() !== track) return;
           if (alt) {
             console.warn('Using playable alternative:', alt.id, alt.title);
             applyAlternative(track, alt);
+            S.loadNote = 'загружаю альтернативную загрузку…';
+            applyTrackMeta(); updateUI();
             try {
               await startStreamPlayback(track, token);
             } catch (e2) {
+              if (e2 && e2.code === 'blocked') throw e2;
               alt = null;
             }
           }
           if (!alt) {
+            if (token !== S.loadSeq || currentTrack() !== track) return;
             stopStream();
-            els.trackMeta.textContent = 'Поток недоступен, включаю YouTube-плеер…';
-            els.trackMeta.classList.remove('error');
-            await playYouTube(track);
+            S.streamMode = false;
+            S.streamState = 'loading';
+            S.loadNote = '';
+            applyTrackMeta(); updateUI();
+            try {
+              await playYouTube(track);
+            } catch (ytErr) {
+              throw new Error('stream');
+            }
           }
         }
       } else {
@@ -897,16 +1244,23 @@
       updateMediaSession();
     } catch (err) {
       if (token === S.loadSeq) {
-        var msg = String((err && err.message) || err);
-        if (/blocked|unavailable|недоступ|заблок|blocked it/i.test(msg)) {
+        S.playing = false;
+        S.streamState = 'error';
+        S.loadNote = '';
+        var code = String((err && err.code) || (err && err.message) || err);
+        if (code === 'blocked' || /autoplay/i.test(code)) {
+          showError('Не удалось запустить звук. Нажмите ▶ ещё раз.');
+        } else if (/blocked|unavailable|недоступ|заблок|blocked it/i.test(code)) {
           showError('Ролик недоступен. Попробуйте другой результат или включите VPN.');
         } else {
-          showError(msg);
+          showError('Не удалось загрузить трек. Проверьте интернет и нажмите ▶, чтобы повторить.');
         }
       }
     } finally {
-      S.starting = false;
-      updateUI();
+      if (token === S.loadSeq) {
+        S.starting = false;
+        updateUI();
+      }
     }
   }
 
@@ -915,12 +1269,14 @@
       S.offset = S.audio.currentTime || 0;
       try { S.audio.pause(); } catch (e) {}
       S.playing = false;
+      S.streamState = 'paused';
+      applyTrackMeta();
       updateUI(); updateMediaSession();
       return;
     }
     if (S.ytMode && S.ytPlayer && S.ytReady) {
       try { S.ytPlayer.pauseVideo(); } catch (e) {}
-      S.playing = false; updateUI(); updateMediaSession();
+      S.playing = false; S.streamState = 'paused'; applyTrackMeta(); updateUI(); updateMediaSession();
       return;
     }
     if (!S.playing) return;
@@ -933,6 +1289,13 @@
   }
 
   function togglePlay() { S.playing ? pause() : play(); }
+
+  // Идёт ли воспроизведение или попытка его начать (важно для «следующий»
+  // и переключения треков, пока текущий ещё грузится).
+  function isPlayActive() {
+    return !!(S.playing || S.starting || S.streamState === 'loading' ||
+      S.streamState === 'buffering' || S.ytMode);
+  }
 
   function stop() {
     stopYouTube();
@@ -1007,11 +1370,12 @@
     S.ytMode = false;
     stopStream();
     stopAll();
-    if (!S.tracks.length) { S.index = -1; renderTrackInfo(); renderQueue(); updateUI(); return; }
+    if (!S.tracks.length) { S.index = -1; renderTrackInfo(); renderQueue(); renderHistory(); updateUI(); return; }
     S.index = (i + S.tracks.length) % S.tracks.length;
     S.offset = 0;
     renderTrackInfo();
     renderQueue();
+    renderHistory();
     updateUI();
     updateMediaSession();
     if (autoplay) play();
@@ -1019,11 +1383,11 @@
 
   function stepTrack(dir) {
     if (!S.tracks.length) return;
-    var wasPlaying = S.playing;
+    var wasPlaying = isPlayActive();
     selectTrack(S.index + dir, wasPlaying);
   }
 
-  // --- Поиск и плейлисты --------------------------------------------------
+  // --- Поиск, очередь и история ------------------------------------------
 
   function makeTrack(item) {
     return {
@@ -1043,127 +1407,166 @@
     };
   }
 
-  function playlistItemFromResult(item) {
-    return {
-      uid: uid(),
+  // --- История и очередь --------------------------------------------------
+
+  function loadHistory() {
+    try {
+      var raw = localStorage.getItem(HIST_KEY);
+      if (!raw) return;
+      var parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return;
+      S.history = parsed.filter(function (h) {
+        return h && typeof h.id === 'string' && h.id;
+      }).map(function (h) {
+        return {
+          id: h.id,
+          title: String(h.title || 'Без названия'),
+          channel: String(h.channel || ''),
+          durationSec: Number(h.durationSec) || 0,
+          thumbnail: String(h.thumbnail || ''),
+          views: Number(h.views) || 0,
+          region: String(h.region || ''),
+          playedAt: Number(h.playedAt) || 0
+        };
+      }).slice(0, HISTORY_MAX);
+    } catch (e) {}
+  }
+
+  function saveHistory() {
+    try { localStorage.setItem(HIST_KEY, JSON.stringify(S.history)); } catch (e) {}
+  }
+
+  function fmtAgo(ts) {
+    if (!ts) return '';
+    var d = Date.now() - ts;
+    if (d < 60000) return 'только что';
+    if (d < 3600000) return Math.floor(d / 60000) + ' мин назад';
+    if (d < 86400000) return Math.floor(d / 3600000) + ' ч назад';
+    if (d < 2 * 86400000) return 'вчера';
+    try {
+      return new Date(ts).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' });
+    } catch (e) { return ''; }
+  }
+
+  function addHistory(item) {
+    if (!item || !item.id) return;
+    var existing = null;
+    S.history = S.history.filter(function (h) {
+      if (h.id === item.id) { existing = h; return false; }
+      return true;
+    });
+    S.history.unshift({
       id: item.id,
-      title: item.title,
-      channel: item.channel || '',
-      durationSec: Number(item.durationSec) || 0,
-      thumbnail: item.thumbnail || '',
-      views: Number(item.views) || 0,
-      region: item.region || ''
-    };
-  }
-
-  function loadPlaylists() {
-    try {
-      var raw = localStorage.getItem(PLAY_KEY);
-      if (raw) {
-        var parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length) S.playlists = parsed;
-      }
-    } catch (e) {}
-    if (!S.playlists.length) S.playlists = [{ id: uid(), name: 'Мой плейлист', tracks: [] }];
-    try {
-      var settings = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
-      if (settings.activePlaylistId) S.activePlaylistId = settings.activePlaylistId;
-    } catch (e) {}
-    var found = S.playlists.some(function (p) { return p.id === S.activePlaylistId; });
-    if (!found) S.activePlaylistId = S.playlists[0].id;
-  }
-
-  function savePlaylists() {
-    try { localStorage.setItem(PLAY_KEY, JSON.stringify(S.playlists)); } catch (e) {}
-    saveSettings();
-  }
-
-  function renderPlaylists() {
-    els.playlistTabs.innerHTML = '';
-    S.playlists.forEach(function (pl) {
-      var b = document.createElement('button');
-      b.type = 'button';
-      b.textContent = pl.name + ' (' + pl.tracks.length + ')';
-      if (pl.id === S.activePlaylistId) b.className = 'active';
-      b.addEventListener('click', function () {
-        S.activePlaylistId = pl.id;
-        saveSettings();
-        renderPlaylists();
-      });
-      els.playlistTabs.appendChild(b);
+      title: item.title || (existing && existing.title) || 'Без названия',
+      channel: item.channel || (existing && existing.channel) || '',
+      durationSec: Number(item.durationSec) || (existing && existing.durationSec) || 0,
+      thumbnail: item.thumbnail || (existing && existing.thumbnail) || '',
+      views: Number(item.views) || (existing && existing.views) || 0,
+      region: item.region || (existing && existing.region) || '',
+      playedAt: Date.now()
     });
+    if (S.history.length > HISTORY_MAX) S.history.length = HISTORY_MAX;
+    saveHistory();
+    renderHistory();
+  }
 
-    els.addTarget.innerHTML = '';
-    S.playlists.forEach(function (pl) {
-      var o = document.createElement('option');
-      o.value = pl.id;
-      o.textContent = pl.name;
-      els.addTarget.appendChild(o);
+  function recordHistoryFromTrack(t) {
+    if (!t || !t.youtube || !t.youtube.id) return;
+    // Повторный play/пауза того же трека не перерисовывает список.
+    if (S.history[0] && S.history[0].id === t.youtube.id &&
+        Date.now() - S.history[0].playedAt < 45000) return;
+    addHistory({
+      id: t.youtube.id,
+      title: t.youtube.title || t.name,
+      channel: t.youtube.channel || '',
+      durationSec: Number(t.youtube.durationSec) || 0,
+      thumbnail: t.youtube.thumbnail || '',
+      views: Number(t.youtube.views) || 0,
+      region: t.youtube.region || ''
     });
-    if (activePlaylist()) els.addTarget.value = activePlaylist().id;
+  }
 
-    els.playlistItems.innerHTML = '';
-    var pl = activePlaylist();
-    if (!pl || !pl.tracks.length) {
+  function removeHistory(id) {
+    S.history = S.history.filter(function (h) { return h.id !== id; });
+    saveHistory();
+    renderHistory();
+  }
+
+  function clearHistory() {
+    if (!S.history.length) return;
+    if (typeof confirm === 'function' && !confirm('Очистить историю треков?')) return;
+    S.history = [];
+    saveHistory();
+    renderHistory();
+  }
+
+  function renderHistory() {
+    if (!els.historyItems) return;
+    els.historyItems.innerHTML = '';
+    if (els.clearHistoryBtn) els.clearHistoryBtn.disabled = !S.history.length;
+    if (!S.history.length) {
       var empty = document.createElement('div');
       empty.className = 'empty';
-      empty.textContent = 'Пусто. Добавляйте треки кнопкой + в результатах поиска.';
-      els.playlistItems.appendChild(empty);
+      empty.textContent = 'Пока пусто. Включите любой трек — он появится здесь и будет запускаться в один тап.';
+      els.historyItems.appendChild(empty);
       return;
     }
-
-    pl.tracks.forEach(function (item, i) {
+    var cur = currentTrack();
+    var curId = cur && cur.youtube ? cur.youtube.id : '';
+    S.history.forEach(function (h) {
       var row = document.createElement('div');
-      row.className = 'pl-item';
-      var title = document.createElement('button');
-      title.type = 'button';
-      title.className = 'pl-title';
-      title.textContent = (i + 1) + '. ' + item.title;
-      var cur = currentTrack();
-      if (cur && cur.youtube && cur.youtube.id === item.id) title.className += ' active';
-      title.title = item.title + (item.channel ? ' — ' + item.channel : '');
-      title.addEventListener('click', function () { playPlaylistItem(i); });
-      row.appendChild(title);
+      row.className = 'hist-item' + (h.id === curId ? ' active' : '');
 
+      var open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'hist-open';
+      open.title = h.title + (h.channel ? ' — ' + h.channel : '');
+      if (h.thumbnail) {
+        var img = document.createElement('img');
+        img.className = 'hist-thumb';
+        img.alt = '';
+        img.loading = 'lazy';
+        img.src = h.thumbnail;
+        img.onerror = function () { img.style.visibility = 'hidden'; };
+        open.appendChild(img);
+      }
+      var text = document.createElement('span');
+      text.className = 'hist-text';
+      var title = document.createElement('span');
+      title.className = 'hist-title';
+      title.textContent = h.title;
+      var meta = document.createElement('span');
+      meta.className = 'hist-meta';
+      var parts = [];
+      if (h.channel) parts.push(h.channel);
+      if (h.durationSec) parts.push(fmtTime(h.durationSec));
+      var ago = fmtAgo(h.playedAt);
+      if (ago) parts.push(ago);
+      meta.textContent = parts.join(' · ');
+      text.appendChild(title);
+      text.appendChild(meta);
+      open.appendChild(text);
+      open.addEventListener('click', function () { playHistoryItem(h.id); });
+      row.appendChild(open);
 
-
-      [['▲', function () { movePlaylistItem(i, -1); }],
-       ['▼', function () { movePlaylistItem(i, 1); }],
-       ['×', function () { removePlaylistItem(i); }]].forEach(function (spec) {
-        var btn = document.createElement('button');
-        btn.type = 'button';
-        btn.textContent = spec[0];
-        btn.addEventListener('click', spec[1]);
-        row.appendChild(btn);
-      });
-      els.playlistItems.appendChild(row);
+      var rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'hist-remove';
+      rm.textContent = '×';
+      rm.title = 'Убрать из истории';
+      rm.setAttribute('aria-label', 'Убрать из истории');
+      rm.addEventListener('click', function () { removeHistory(h.id); });
+      row.appendChild(rm);
+      els.historyItems.appendChild(row);
     });
   }
 
-  function movePlaylistItem(i, dir) {
-    var pl = activePlaylist();
-    if (!pl) return;
-    var j = i + dir;
-    if (j < 0 || j >= pl.tracks.length) return;
-    var tmp = pl.tracks[i];
-    pl.tracks[i] = pl.tracks[j];
-    pl.tracks[j] = tmp;
-    savePlaylists();
-    renderPlaylists();
-  }
-
-  function removePlaylistItem(i) {
-    var pl = activePlaylist();
-    if (!pl) return;
-    pl.tracks.splice(i, 1);
-    savePlaylists();
-    renderPlaylists();
-  }
-
-  function playPlaylistItem(i) {
-    var pl = activePlaylist();
-    if (!pl || !pl.tracks[i]) return;
-    var item = pl.tracks[i];
+  function playHistoryItem(id) {
+    var item = null;
+    for (var i = 0; i < S.history.length; i++) {
+      if (S.history[i].id === id) { item = S.history[i]; break; }
+    }
+    if (!item) return;
     var found = -1;
     for (var k = 0; k < S.tracks.length; k++) {
       if (S.tracks[k].youtube && S.tracks[k].youtube.id === item.id) { found = k; break; }
@@ -1175,25 +1578,21 @@
     selectTrack(found, true);
   }
 
-  function addToPlaylist(item, targetId) {
-    var pl = null;
-    for (var i = 0; i < S.playlists.length; i++) {
-      if (S.playlists[i].id === targetId) pl = S.playlists[i];
-    }
-    if (!pl) pl = activePlaylist();
-    if (!pl) return;
-    for (var j = 0; j < pl.tracks.length; j++) {
-      if (pl.tracks[j].id === item.id) { setStatus('Уже есть в «' + pl.name + '»'); return; }
-    }
-    pl.tracks.push(playlistItemFromResult(item));
-    savePlaylists();
-    renderPlaylists();
-    setStatus('Добавлено в «' + pl.name + '»');
-  }
-
   function playResult(item) {
     S.tracks.push(makeTrack(item));
     selectTrack(S.tracks.length - 1, true);
+  }
+
+  function addToQueue(item) {
+    for (var i = 0; i < S.tracks.length; i++) {
+      if (S.tracks[i].youtube && S.tracks[i].youtube.id === item.id) {
+        setStatus('Трек уже в очереди');
+        return;
+      }
+    }
+    S.tracks.push(makeTrack(item));
+    renderQueue();
+    setStatus('Добавлено в очередь · всего ' + S.tracks.length);
   }
 
   function queueAllResults() {
@@ -1201,19 +1600,6 @@
     S.tracks = S.results.map(makeTrack);
     selectTrack(0, true);
     setStatus('В очереди ' + S.tracks.length + ' треков');
-  }
-
-  function playWholePlaylist() {
-    var pl = activePlaylist();
-    if (!pl || !pl.tracks.length) { setStatus('Плейлист пуст'); return; }
-    S.tracks = pl.tracks.map(makeTrack);
-    selectTrack(0, true);
-  }
-
-  function saveCurrentToPlaylist() {
-    var t = currentTrack();
-    if (!t || !t.youtube) { setStatus('Текущий трек — локальный файл'); return; }
-    addToPlaylist(t.youtube, (activePlaylist() || {}).id);
   }
 
   async function runSearch(query) {
@@ -1280,8 +1666,8 @@
       var add = document.createElement('button');
       add.type = 'button';
       add.textContent = '+';
-      add.title = 'Добавить в плейлист';
-      add.addEventListener('click', function () { addToPlaylist(item, els.addTarget.value); });
+      add.title = 'Добавить в очередь';
+      add.addEventListener('click', function () { addToQueue(item); });
       actions.appendChild(play);
       actions.appendChild(add);
       li.appendChild(actions);
@@ -1411,13 +1797,61 @@
     });
   }
 
+  function isLoadingState() {
+    return S.streamState === 'loading' || S.streamState === 'buffering';
+  }
+
+  // Текст под названием трека: явно показывает, что происходит —
+  // «загрузка…», «буферизация…», «поток», «пауза» или ошибка.
+  function applyTrackMeta() {
+    var t = currentTrack();
+    if (!t || t.source !== 'youtube') return;
+    if (S.streamState === 'error') {
+      els.trackMeta.classList.add('error');
+      els.trackMeta.classList.remove('loading');
+      return;
+    }
+    els.trackMeta.classList.remove('error');
+    els.trackMeta.classList.toggle('loading', isLoadingState());
+    var state = S.streamState;
+    var head = t.youtube.channel || 'YouTube';
+    var text;
+    if (S.ytMode) {
+      var ylabel;
+      if (state === 'loading') ylabel = 'загрузка…';
+      else if (state === 'buffering') ylabel = 'буферизация…';
+      else if (state === 'paused') ylabel = 'пауза';
+      else if (state === 'playing') ylabel = 'YouTube-плеер';
+      else ylabel = 'YouTube-плеер';
+      var ydur = 0;
+      try { ydur = S.ytPlayer && S.ytReady ? (S.ytPlayer.getDuration() || 0) : 0; } catch (e) {}
+      text = head + ' · ' + ylabel + (state === 'loading' || state === 'buffering' ? '' :
+        ' · ' + fmtTime(ydur || (t.youtube.durationSec || 0)));
+    } else if (S.streamMode || state === 'loading' || state === 'buffering' ||
+               state === 'playing' || state === 'paused') {
+      var label;
+      if (state === 'loading') label = S.loadNote || 'загрузка…';
+      else if (state === 'buffering') label = 'буферизация…';
+      else if (state === 'paused') label = 'пауза';
+      else label = S.bgMode ? 'поток (фон)' : 'поток';
+      var sdur = (S.audio && isFinite(S.audio.duration)) ? S.audio.duration : 0;
+      text = head + ' · ' + label + ' · ' + fmtTime(sdur || (t.youtube.durationSec || 0));
+      if (t.alternativeOf) text += ' · альтернативная загрузка';
+    } else {
+      var b = t.buffer;
+      text = head + ' · ' + (b ? Math.round(b.sampleRate / 1000) + ' кГц · ' : '') +
+        fmtTime(b ? b.duration : (t.youtube.durationSec || 0));
+    }
+    els.trackMeta.textContent = text;
+  }
+
   function renderTrackInfo() {
     var t = currentTrack();
     els.cover.innerHTML = '';
-    els.trackMeta.classList.remove('error');
     if (!t) {
       els.trackName.textContent = 'Трек не загружен';
       els.trackMeta.textContent = 'Найдите трек выше или загрузите файл';
+      els.trackMeta.classList.remove('error', 'loading');
       els.sourceBadge.textContent = '';
       els.cover.textContent = '♪';
       document.title = 'Музыкальный плеер — поиск YouTube, EQ, скорость';
@@ -1428,22 +1862,6 @@
     els.sourceBadge.textContent = t.source === 'youtube' ? 'YouTube' : 'файл';
     var b = t.buffer;
     if (t.source === 'youtube') {
-      if (S.streamMode && S.audio && currentTrack() === t) {
-        var sdur = isFinite(S.audio.duration) ? S.audio.duration : 0;
-        els.trackMeta.textContent = (t.youtube.channel || 'YouTube') + ' · ' +
-          (S.bgMode ? 'поток (фон)' : 'поток') + ' · ' +
-          fmtTime(sdur || (t.youtube.durationSec || 0));
-      } else if (S.ytMode && currentTrack() === t) {
-        var dur = 0;
-        try { dur = S.ytPlayer && S.ytReady ? (S.ytPlayer.getDuration() || 0) : 0; } catch (e) {}
-        els.trackMeta.textContent = (t.youtube.channel || 'YouTube') + ' · YouTube-плеер · ' +
-          fmtTime(dur || (t.youtube.durationSec || 0));
-      } else {
-        els.trackMeta.textContent = (t.youtube.channel || 'YouTube') + ' · ' +
-          (b ? Math.round(b.sampleRate / 1000) + ' кГц · ' : '') +
-          fmtTime(b ? b.duration : (t.youtube.durationSec || 0));
-      }
-      if (t.alternativeOf) els.trackMeta.textContent += ' · альтернативная загрузка';
       if (t.youtube.thumbnail) {
         var img = document.createElement('img');
         img.alt = '';
@@ -1453,7 +1871,9 @@
       } else {
         els.cover.textContent = '♪';
       }
+      applyTrackMeta();
     } else {
+      els.trackMeta.classList.remove('error', 'loading');
       els.trackMeta.textContent = b
         ? b.numberOfChannels + ' кан. · ' + Math.round(b.sampleRate / 1000) + ' кГц · ' + fmtTime(b.duration)
         : 'файл';
@@ -1474,7 +1894,7 @@
       btn.textContent = (i + 1) + '. ' + t.name;
       btn.title = t.name;
       if (i === S.index) btn.className = 'active';
-      btn.addEventListener('click', function () { selectTrack(i, S.playing); });
+      btn.addEventListener('click', function () { selectTrack(i, isPlayActive()); });
       li.appendChild(btn);
       els.playlist.appendChild(li);
     });
@@ -1529,7 +1949,6 @@
         speed: S.speed, volume: S.volume,
         eq: S.eq, preset: S.preset,
         bandCount: S.bandCount,
-        activePlaylistId: S.activePlaylistId,
         bgMode: S.bgMode
       }));
     } catch (e) {}
@@ -1563,10 +1982,17 @@
     var t = currentTrack();
     if (!t) { els.miniPlayer.classList.add('hidden'); return; }
     els.miniPlayer.classList.remove('hidden');
-    els.miniTitle.textContent = t.name;
+    if (els.miniTitle.textContent !== t.name) els.miniTitle.textContent = t.name;
     var meta = t.youtube ? (t.youtube.channel || 'YouTube') : 'файл';
-    if (S.bgMode) meta += ' · фон';
-    els.miniMeta.textContent = meta;
+    if (t.source === 'youtube') {
+      if (S.streamState === 'loading') meta += ' · загрузка…';
+      else if (S.streamState === 'buffering') meta += ' · буферизация…';
+      else if (S.streamState === 'paused' && (S.streamMode || S.ytMode)) meta += ' · пауза';
+      else if (S.streamState === 'playing' && (S.streamMode || S.ytMode)) {
+        meta += S.bgMode ? ' · поток (фон)' : ' · поток';
+      } else if (S.bgMode) meta += ' · фон';
+    }
+    if (els.miniMeta.textContent !== meta) els.miniMeta.textContent = meta;
     if (els.miniCover) {
       var wantSrc = t.youtube && t.youtube.thumbnail ? t.youtube.thumbnail : '';
       var cur = els.miniCover.querySelector('img');
@@ -1584,8 +2010,10 @@
         els.miniCover.textContent = '♪';
       }
     }
+    var busy = isLoadingState();
     els.miniPlay.textContent = S.playing ? '⏸' : '▶';
-    els.miniPlay.setAttribute('aria-label', S.playing ? 'Пауза' : 'Воспроизвести');
+    els.miniPlay.classList.toggle('loading', busy);
+    els.miniPlay.setAttribute('aria-label', busy ? 'Загрузка' : (S.playing ? 'Пауза' : 'Воспроизвести'));
     var dur = 0, pos = 0;
     if (S.streamMode && S.audio) {
       dur = isFinite(S.audio.duration) ? S.audio.duration : 0;
@@ -1643,11 +2071,14 @@
     els.durTime.textContent = fmtTime(dur);
     var outRate = sourceRate();
     var outDur = fmtTime(dur / Math.max(outRate, 0.01));
-    els.outTime.textContent = S.ytMode ? 'YouTube'
-      : (S.streamMode ? 'поток · выход ' + outDur : 'выход ' + outDur);
+    var busy = isLoadingState();
+    els.outTime.textContent = busy
+      ? (S.streamState === 'buffering' ? 'буферизация…' : 'загрузка…')
+      : (S.ytMode ? 'YouTube' : (S.streamMode ? 'поток · выход ' + outDur : 'выход ' + outDur));
     if (!scrubbing) els.seek.value = dur ? Math.round(pos / dur * 1000) : 0;
     els.playBtn.textContent = S.playing ? '⏸' : '▶';
-    els.playBtn.setAttribute('aria-label', S.playing ? 'Пауза' : 'Воспроизвести');
+    els.playBtn.classList.toggle('loading', busy);
+    els.playBtn.setAttribute('aria-label', busy ? 'Загрузка' : (S.playing ? 'Пауза' : 'Воспроизвести'));
     renderMini();
     updatePositionState();
   }
@@ -1711,42 +2142,7 @@
     runSearch(els.searchInput.value);
   });
   els.queueAllBtn.addEventListener('click', queueAllResults);
-  els.newPlaylistBtn.addEventListener('click', function () {
-    var name = prompt('Название плейлиста', 'Плейлист ' + (S.playlists.length + 1));
-    if (!name || !name.trim()) return;
-    var pl = { id: uid(), name: name.trim().slice(0, 60), tracks: [] };
-    S.playlists.push(pl);
-    S.activePlaylistId = pl.id;
-    savePlaylists();
-    renderPlaylists();
-  });
-  els.renamePlaylistBtn.addEventListener('click', function () {
-    var pl = activePlaylist();
-    if (!pl) return;
-    var name = prompt('Новое название', pl.name);
-    if (!name || !name.trim()) return;
-    pl.name = name.trim().slice(0, 60);
-    savePlaylists();
-    renderPlaylists();
-  });
-  els.deletePlaylistBtn.addEventListener('click', function () {
-    var pl = activePlaylist();
-    if (!pl || !confirm('Удалить плейлист «' + pl.name + '»?')) return;
-    S.playlists = S.playlists.filter(function (p) { return p.id !== pl.id; });
-    if (!S.playlists.length) S.playlists = [{ id: uid(), name: 'Мой плейлист', tracks: [] }];
-    S.activePlaylistId = S.playlists[0].id;
-    savePlaylists();
-    renderPlaylists();
-  });
-  els.playPlaylistBtn.addEventListener('click', playWholePlaylist);
-  els.saveCurrentBtn.addEventListener('click', saveCurrentToPlaylist);
-  els.addTarget.addEventListener('change', function () {
-    if (S.restoring) return;
-    S.activePlaylistId = els.addTarget.value;
-    saveSettings();
-    renderPlaylists();
-  });
-
+  if (els.clearHistoryBtn) els.clearHistoryBtn.addEventListener('click', clearHistory);
   els.playBtn.addEventListener('click', togglePlay);
   els.prevBtn.addEventListener('click', function () { stepTrack(-1); });
   els.nextBtn.addEventListener('click', function () { stepTrack(1); });
@@ -1909,12 +2305,13 @@
   setTimeout(function () { S.restoring = false; }, 1500);
 
   loadSettings();
+  loadHostHealth();
   if (location.hash === '#debug') window.__S = S;
   document.body.classList.toggle('ios', IS_IOS);
-  loadPlaylists();
+  loadHistory();
   buildBands();
   syncControls();
-  renderPlaylists();
+  renderHistory();
   renderTrackInfo();
   renderQueue();
   updateUI();

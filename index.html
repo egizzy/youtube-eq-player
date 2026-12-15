@@ -10,12 +10,20 @@
   <meta name="apple-mobile-web-app-title" content="YouTube EQ">
   <meta name="format-detection" content="telephone=no">
   <meta name="color-scheme" content="dark">
-  <meta name="description" content="Плеер для музыки с YouTube: поиск, плейлисты, эквалайзер, скорость и фоновое воспроизведение на iPhone. Работает без компьютера.">
+  <meta name="description" content="Плеер для музыки с YouTube: поиск, история треков, эквалайзер, скорость и фоновое воспроизведение на iPhone. Работает без компьютера.">
   <link rel="manifest" href="./manifest.json">
   <link rel="apple-touch-icon" sizes="192x192" href="./icon-192.png">
   <link rel="icon" href="./icon-192.png">
   <title>Музыкальный плеер — поиск YouTube, EQ, скорость</title>
-  <link rel="stylesheet" href="./styles.css?v=22">
+  <link rel="preconnect" href="https://yt.chocolatemoo53.com">
+  <link rel="preconnect" href="https://yt-comp1.chocolatemoo53.com">
+  <link rel="preconnect" href="https://yt-comp2.chocolatemoo53.com">
+  <link rel="preconnect" href="https://yt-comp3.chocolatemoo53.com">
+  <link rel="preconnect" href="https://yt-comp4.chocolatemoo53.com">
+  <link rel="preconnect" href="https://yt-comp5.chocolatemoo53.com">
+  <link rel="preconnect" href="https://yt-comp6.chocolatemoo53.com">
+  <link rel="preconnect" href="https://i.ytimg.com">
+  <link rel="stylesheet" href="./styles.css?v=23">
 </head>
 <body>
   <div class="app">
@@ -24,7 +32,7 @@
         <div class="logo">♪</div>
         <div>
           <h1>Плеер</h1>
-          <p>YouTube · плейлисты · EQ · скорость</p>
+          <p>YouTube · история · EQ · скорость</p>
         </div>
       </div>
       <button id="helpBtn" class="icon-btn" type="button" aria-label="Как запустить">?</button>
@@ -33,7 +41,7 @@
     <nav class="section-nav" aria-label="Разделы">
       <button type="button" data-goto="searchCard">Поиск</button>
       <button type="button" data-goto="playerCard">Плеер</button>
-      <button type="button" data-goto="libraryCard">Плейлисты</button>
+      <button type="button" data-goto="historyCard">История</button>
       <button type="button" data-goto="eqCard">EQ</button>
     </nav>
 
@@ -47,7 +55,7 @@
       <ol>
         <li>Введите артиста или трек и нажмите «Найти».</li>
         <li>Нажмите ▶ у результата — трек сразу заиграет.</li>
-        <li>«+» добавляет трек в плейлист, «Добавить все» — в очередь.</li>
+        <li>«+» добавляет трек в очередь, «Добавить все» — всю выдачу. Сыгранные треки сохраняются в «Истории» и запускаются оттуда в один тап.</li>
       </ol>
       <p id="helpMode" class="help-mode"></p>
       <p><b>iPhone.</b> Откройте ссылку в Safari → «Поделиться» → «На домашний экран». Музыка продолжает играть при выключенном экране, а на экране блокировки появляются кнопки управления. В облачном режиме компьютер не нужен; при локальном запуске телефон должен быть в той же Wi-Fi.</p>
@@ -71,23 +79,13 @@
         <button id="queueAllBtn" class="text-btn wide hidden" type="button">Добавить все результаты в очередь ▶</button>
       </section>
 
-      <section id="libraryCard" class="card library-card">
+      <section id="historyCard" class="card library-card">
         <div class="card-head">
-          <h2>Плейлисты</h2>
-          <button id="newPlaylistBtn" class="mini-btn" type="button">+ Новый</button>
+          <h2>История треков</h2>
+          <button id="clearHistoryBtn" class="mini-btn danger" type="button">Очистить</button>
         </div>
-        <div id="playlistTabs" class="playlist-tabs"></div>
-        <div class="add-target">
-          <label for="addTarget">Результаты добавлять в:</label>
-          <select id="addTarget"></select>
-        </div>
-        <div class="library-toolbar">
-          <button id="playPlaylistBtn" class="mini-btn accent" type="button">▶ Слушать</button>
-          <button id="saveCurrentBtn" class="mini-btn" type="button">+ Текущий</button>
-          <button id="renamePlaylistBtn" class="mini-btn" type="button">Переименовать</button>
-          <button id="deletePlaylistBtn" class="mini-btn danger" type="button">Удалить</button>
-        </div>
-        <div id="playlistItems" class="playlist-items"></div>
+        <p class="history-hint">Треки, которые вы уже слушали. Нажмите на трек — он заиграет сразу, без поиска.</p>
+        <div id="historyItems" class="history-items"></div>
       </section>
 
       <section class="card track-card">
@@ -216,6 +214,6 @@
     <span class="mini-progress"><span id="miniBar"></span></span>
   </div>
 
-  <script src="./app.js?v=22"></script>
+  <script src="./app.js?v=23"></script>
 </body>
 </html>

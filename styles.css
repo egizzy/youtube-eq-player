@@ -118,22 +118,8 @@ button { cursor: pointer; touch-action: manipulation; }
 }
 .result-actions button:first-child { color: var(--accent-2); }
 
-/* --- Плейлисты ---------------------------------------------------------- */
+/* --- История треков ----------------------------------------------------- */
 
-.playlist-tabs { display: flex; gap: 6px; overflow-x: auto; margin: 12px 0; padding-bottom: 3px; }
-.playlist-tabs button {
-  flex: 0 0 auto; min-height: 34px; padding: 0 12px; border-radius: 999px;
-  border: 1px solid var(--line); background: var(--card-2); color: var(--muted); font-size: 12px;
-}
-.playlist-tabs button.active { border-color: var(--accent); color: var(--accent-2); background: #2b2114; }
-
-.add-target { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
-.add-target select {
-  flex: 1; min-height: 36px; padding: 0 8px; border-radius: 9px;
-  background: var(--card-2); color: var(--text); border: 1px solid var(--line);
-}
-
-.library-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .mini-btn {
   min-height: 34px; padding: 0 10px; border-radius: 9px;
   border: 1px solid var(--line); background: var(--card-2); color: var(--text); font-size: 12px;
@@ -141,21 +127,30 @@ button { cursor: pointer; touch-action: manipulation; }
 .mini-btn.accent { border-color: #6b4d1c; color: var(--accent-2); background: #2a2113; }
 .mini-btn.danger { color: var(--danger); }
 
-.playlist-items { margin-top: 10px; }
-.playlist-items .empty { color: var(--muted); font-size: 12px; padding: 10px 0; }
-.pl-item {
+.history-hint { margin: 8px 0 0; color: var(--muted); font-size: 12px; line-height: 1.4; }
+.history-items { margin-top: 10px; max-height: 360px; overflow: auto; -webkit-overflow-scrolling: touch; }
+.history-items .empty { color: var(--muted); font-size: 12px; padding: 12px 0; }
+.hist-item {
   display: flex; align-items: center; gap: 6px; padding: 7px 0;
   border-top: 1px solid #23262e;
 }
-.pl-item .pl-title {
-  flex: 1; min-width: 0; text-align: left; background: transparent; border: 0;
-  color: var(--text); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+.hist-open {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px;
+  padding: 0; background: transparent; border: 0; color: var(--text); text-align: left;
 }
-.pl-item .pl-title.active { color: var(--accent-2); }
-.pl-item .pl-meta { font-size: 10px; color: var(--muted); }
-.pl-item button:not(.pl-title) {
-  width: 30px; height: 30px; border-radius: 8px; border: 1px solid var(--line);
-  background: var(--card-2); color: var(--muted); font-size: 12px;
+.hist-thumb {
+  flex: 0 0 58px; width: 58px; height: 36px; border-radius: 7px; object-fit: cover;
+  background: #242833;
+}
+.hist-text { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.hist-title {
+  font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.hist-item.active .hist-title { color: var(--accent-2); }
+.hist-meta { font-size: 10px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hist-remove {
+  flex: 0 0 32px; width: 32px; height: 32px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--card-2); color: var(--muted); font-size: 14px;
 }
 
 /* --- Трек и очередь ----------------------------------------------------- */
@@ -173,6 +168,7 @@ button { cursor: pointer; touch-action: manipulation; }
   overflow: hidden; text-overflow: ellipsis;
 }
 .track-meta { color: var(--muted); font-size: 12px; margin-top: 3px; }
+.track-meta.loading { color: var(--accent-2); }
 .track-meta.error { color: var(--danger); }
 .source-badge { font-size: 10px; color: var(--muted); white-space: nowrap; }
 
@@ -224,6 +220,20 @@ input[type="range"]::-moz-range-thumb {
   box-shadow: 0 8px 22px rgba(255, 152, 0, .25);
 }
 .play-btn:active { transform: scale(.96); }
+
+/* Индикатор загрузки/буферизации вместо ▶/⏸ */
+.play-btn.loading, .mini-play.loading { position: relative; color: transparent; }
+.play-btn.loading::after, .mini-play.loading::after {
+  content: ''; position: absolute; left: 50%; top: 50%;
+  width: 24px; height: 24px; margin: -14px 0 0 -14px; border-radius: 50%;
+  border: 3px solid rgba(32, 20, 0, .25); border-top-color: #201400;
+  animation: player-spin .75s linear infinite;
+}
+.mini-play.loading::after { width: 18px; height: 18px; margin: -11px 0 0 -11px; border-width: 2.5px; }
+@keyframes player-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .play-btn.loading::after, .mini-play.loading::after { animation-duration: 1.8s; }
+}
 
 .speed-presets { display: flex; gap: 5px; margin-bottom: 16px; }
 .speed-presets button {
@@ -374,7 +384,7 @@ body.bg-mode { display: block; }
   .app { padding: 12px 10px 0; }
 
   /* Мобильный режим — сразу как приложение: разделы под рукой,
-     плеер идёт сразу после поиска, плейлисты и EQ — ниже. */
+     плеер идёт сразу после поиска, история и EQ — ниже. */
   .section-nav {
     display: flex; gap: 6px; position: sticky;
     top: env(safe-area-inset-top); z-index: 50;
@@ -396,7 +406,7 @@ body.bg-mode { display: block; }
   .track-card { order: 3; }
   .library-card { order: 4; }
   .eq-card { order: 5; }
-  #searchCard, #playerCard, #libraryCard, #eqCard {
+  #searchCard, #playerCard, #historyCard, #eqCard {
     scroll-margin-top: calc(env(safe-area-inset-top) + 62px);
   }
 
@@ -409,7 +419,7 @@ body.bg-mode { display: block; }
   .transport { gap: 18px; }
   .play-btn { width: 72px; height: 72px; font-size: 28px; }
   .speed-presets button { min-height: 38px; }
-  .preset-wrap select, .add-target select, .speed-edit input { font-size: 16px; }
+  .preset-wrap select, .speed-edit input { font-size: 16px; }
   .speed-edit input { width: 72px; height: 34px; }
   .control-head label, .control-head > span { font-size: 13px; }
   .eq-selects { gap: 6px; }

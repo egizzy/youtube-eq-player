@@ -1,9 +1,9 @@
-const CACHE = 'yt-eq-player-v22';
+const CACHE = 'yt-eq-player-v23';
 const ASSETS = [
   './',
   './index.html',
-  './styles.css?v=22',
-  './app.js?v=22',
+  './styles.css?v=23',
+  './app.js?v=23',
   './manifest.json',
   './icon-192.png',
   './icon-512.png'
@@ -33,9 +33,11 @@ self.addEventListener('fetch', (event) => {
 
   if (req.mode === 'navigate') {
     event.respondWith(
-      fetch(req).then((resp) => {
-        const copy = resp.clone();
-        caches.open(CACHE).then((cache) => cache.put('./index.html', copy));
+      fetch(req, { cache: 'no-store' }).then((resp) => {
+        if (resp && resp.ok) {
+          const copy = resp.clone();
+          caches.open(CACHE).then((cache) => cache.put('./index.html', copy));
+        }
         return resp;
       }).catch(() => caches.match('./index.html'))
     );
