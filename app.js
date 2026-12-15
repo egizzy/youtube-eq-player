@@ -62,7 +62,7 @@
     bandInputs: [], bandVals: [],
     results: [], history: [], hostHealth: {},
     restoring: true,
-    ytPlayer: null, ytMode: false, ytReady: false, ytPoll: null,
+    ytPlayer: null, ytMode: false, ytReady: false, ytPoll: null, ytWatch: null,
     audio: null, audioNode: null, streamMode: false,
     // idle | loading | buffering | playing | paused | error
     streamState: 'idle', loadNote: '',
@@ -313,8 +313,11 @@
     };
   }
 
-  async function cloudSearch(query, limit) {
+  async function cloudSearch(query, limit, opts) {
     limit = Math.min(50, Math.max(1, limit || 30));
+    opts = opts || {};
+    var reqTimeout = opts.timeout || 7000;
+    var hedgeMs = opts.hedge || 1500;
     var directId = extractVideoIdClient(query);
     if (directId) {
       var info = await cloudVideoInfo(directId);
@@ -349,17 +352,17 @@
     var preferred = [];
     if (S.cloudSearchInst) preferred.push(S.cloudSearchInst);
     var res = await raceJson(order(preferred).map(build), {
-      timeout: 7000, hedge: 1500, accept: accept
+      timeout: reqTimeout, hedge: hedgeMs, accept: accept
     });
     var out = res ? result(res) : null;
     if (out) return out;
 
-    if (!cloudExtras.length) {
+    if (!cloudExtras.length && !opts.noExtras) {
       await loadCloudExtras();
       var rest = cloudExtras.slice();
       if (rest.length) {
         var res2 = await raceJson(rest.map(build), {
-          timeout: 6000, hedge: 1200, accept: accept
+          timeout: Math.min(reqTimeout, 5000), hedge: 1200, accept: accept
         });
         out = res2 ? result(res2) : null;
         if (out) return out;
@@ -383,7 +386,7 @@
         s.async = true;
         document.head.appendChild(s);
       }
-      setTimeout(function () { resolve(window.YT || null); }, 10000);
+      setTimeout(function () { resolve(window.YT || null); }, 7000);
     }).then(function (YT) {
       if (!YT || !YT.Player) return null;
       if (S.ytPlayer) return S.ytPlayer;
@@ -405,7 +408,7 @@
             onError: onYouTubeError
           }
         });
-        setTimeout(function () { resolve(S.ytPlayer); }, 8000);
+        setTimeout(function () { resolve(S.ytPlayer); }, 7000);
       });
     });
     return S.ytPlayerPromise;
@@ -416,6 +419,7 @@
     var YT = window.YT;
     if (!YT || !YT.PlayerState) return;
     if (e.data === YT.PlayerState.PLAYING) {
+      clearTimeout(S.ytWatch); S.ytWatch = null;
       S.streamState = 'playing';
       S.playing = true;
       recordHistoryFromTrack(currentTrack());
@@ -433,25 +437,67 @@
     }
   }
 
+  function failYouTube(message) {
+    clearTimeout(S.ytWatch); S.ytWatch = null;
+    clearInterval(S.ytPoll); S.ytPoll = null;
+    try { if (S.ytPlayer && S.ytReady) S.ytPlayer.stopVideo(); } catch (e) {}
+    S.ytMode = false;
+    S.playing = false;
+    S.starting = false;
+    S.streamState = 'error';
+    showError(message || 'Не удалось включить трек. Проверьте интернет и нажмите ▶, чтобы повторить.');
+    updateUI();
+  }
+
   function onYouTubeError() {
     if (S.ytMode) {
-      S.streamState = 'error';
-      S.playing = false;
-      showError('Этот ролик заблокирован YouTube в вашем регионе. Включите системный VPN и нажмите play снова.');
-      updateUI();
+      failYouTube('Этот ролик заблокирован YouTube в вашем регионе. Включите системный VPN и нажмите play снова.');
     }
   }
 
   function stopYouTube() {
+    clearTimeout(S.ytWatch); S.ytWatch = null;
     clearInterval(S.ytPoll); S.ytPoll = null;
     if (S.ytPlayer && S.ytReady) {
       try { S.ytPlayer.stopVideo(); } catch (e) {}
     }
   }
 
-  async function playYouTube(track) {
+  // YouTube-плеер (скрытый iframe) — запасной вариант для десктопа.
+  // Он не всегда начинает играть сам (автозапуск, буферизация, блокировки),
+  // поэтому подстраховываемся: периодически пробуем playVideo(), а если
+  // за 9 секунд звук так и не пошёл — показываем ошибку, а не «загрузку».
+  function startYouTubeWatchdog(track, token) {
+    clearTimeout(S.ytWatch);
+    var t0 = Date.now();
+    var nextNudge = 700;
+    S.ytWatch = setTimeout(function tick() {
+      S.ytWatch = null;
+      if (!S.ytMode || currentTrack() !== track) return;
+      if (token !== undefined && token !== S.loadSeq) return;
+      if (S.streamState === 'playing') return;
+      var now = Date.now() - t0;
+      if (now >= 9000) {
+        failYouTube('Не удалось включить трек. Проверьте интернет и нажмите ▶, чтобы повторить.');
+        return;
+      }
+      if (now >= nextNudge) {
+        nextNudge = now + 1800;
+        try {
+          if (S.ytPlayer && S.ytReady && S.ytPlayer.getPlayerState &&
+              S.ytPlayer.getPlayerState() !== 1) {
+            S.ytPlayer.playVideo();
+          }
+        } catch (e) {}
+      }
+      S.ytWatch = setTimeout(tick, 250);
+    }, 250);
+  }
+
+  async function playYouTube(track, token) {
     var p = await ensureYouTubePlayer();
     if (!p || !S.ytReady) throw new Error('YouTube IFrame API недоступен');
+    if (token !== undefined && (token !== S.loadSeq || currentTrack() !== track)) return;
     S.ytMode = true;
     S.streamMode = false;
     S.streamState = 'loading';
@@ -460,6 +506,7 @@
     p.loadVideoById({ videoId: track.youtube.id, startSeconds: S.offset || 0 });
     try { p.setPlaybackRate(S.speed); } catch (e) {}
     try { p.setVolume(Math.round(S.volume * 100)); } catch (e) {}
+    startYouTubeWatchdog(track, token);
   }
   function showError(text) {
     els.trackMeta.textContent = text;
@@ -884,10 +931,11 @@
     return left[0];
   }
 
-  var STREAM_START_TIMEOUT = 6000;
-  var STREAM_LOCAL_TIMEOUT = 9000;
-  var STREAM_RESUME_TIMEOUT = 3500;
-  var STREAM_TOTAL_BUDGET = 18000;
+  var STREAM_START_TIMEOUT = 5000;
+  var STREAM_LOCAL_TIMEOUT = 8000;
+  var STREAM_RESUME_TIMEOUT = 3000;
+  var STREAM_TOTAL_BUDGET = 11000;
+  var PLAY_GUARD_MS = 28000;
 
   // Одна попытка запуска потока. Возвращает промис, который всегда
   // разрешается статусом: playing | error | timeout | blocked | stale.
@@ -983,6 +1031,7 @@
     var currentSrc = a.getAttribute('src') || '';
     // Тот же трек уже загружен в элемент — продолжаем с места паузы,
     // не перезагружая поток заново.
+    var tried0 = false;
     var same = a.dataset.videoId === track.youtube.id && currentSrc &&
       urls.indexOf(currentSrc) >= 0 && a.dataset.failedUrl !== currentSrc &&
       a.readyState >= 1;
@@ -1006,10 +1055,12 @@
       // Возобновить не вышло — перезагружаем трек с зеркал.
       a.dataset.failedUrl = currentSrc;
       markHostFail(currentSrc);
+      tried0 = true;
     }
 
     var pending = S.cloud ? orderCloudUrls(urls) : urls.slice();
     var tried = {};
+    if (tried0 && currentSrc) tried[currentSrc] = 1;
     var probeMap = null;
     var probePromise = null;
     var deadline = Date.now() + STREAM_TOTAL_BUDGET;
@@ -1098,6 +1149,49 @@
     return track.buffer;
   }
 
+  function fetchTimeout(url, opts, ms) {
+    var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var o = {};
+    if (opts) for (var k in opts) if (Object.prototype.hasOwnProperty.call(opts, k)) o[k] = opts[k];
+    if (ctrl) o.signal = ctrl.signal;
+    var timer = setTimeout(function () { if (ctrl) { try { ctrl.abort(); } catch (e) {} } }, ms || 10000);
+    return fetch(url, o).then(function (r) { clearTimeout(timer); return r; },
+      function (e) { clearTimeout(timer); throw e; });
+  }
+
+  function normalizeTitle(s) {
+    return String(s || '').toLowerCase()
+      .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+      .replace(/[^a-zа-яё0-9]+/gi, ' ')
+      .trim();
+  }
+
+  var ALT_BAD_WORDS = /\b(slowed|reverb|speed\s*up|sped\s*up|nightcore|8d|bass\s*boost(?:ed)?|remix|cover|karaoke|instrumental|reaction|clips?|shorts|teaser|preview|live|concert|full\s*album|mashup|loop|ai)\b/i;
+
+  // Альтернатива должна быть тем же треком, а не случайным видео с похожим
+  // словом в названии: сверяем длительность, ключевые слова и отсеиваем
+  // замедления/ремиксы/нарезки.
+  function isGoodAlternative(track, cand) {
+    if (!cand || !cand.id || cand.id === track.youtube.id) return false;
+    var origTitle = (track.youtube && track.youtube.title) || track.name || '';
+    var origDur = Number(track.youtube && track.youtube.durationSec) || 0;
+    var candDur = Number(cand.durationSec) || 0;
+    if (origDur && candDur) {
+      if (Math.abs(candDur - origDur) > Math.max(25, origDur * 0.25)) return false;
+    }
+    if (ALT_BAD_WORDS.test(cand.title || '') && !ALT_BAD_WORDS.test(origTitle)) return false;
+    var a = normalizeTitle(origTitle);
+    var b = normalizeTitle(cand.title);
+    var words = a.split(/\s+/).filter(function (w) { return w.length >= 4; });
+    if (words.length) {
+      var hit = words.some(function (w) { return b.indexOf(w) >= 0; });
+      if (!hit) return false;
+    } else if (a && b.indexOf(a) < 0) {
+      return false;
+    }
+    return true;
+  }
+
   async function findAlternative(track) {
     try {
       var title = track.name || (track.youtube && track.youtube.title) || '';
@@ -1108,10 +1202,10 @@
         if (title) queries.push(title);
         if (channel && title) queries.push(channel + ' ' + title);
         for (var qi = 0; qi < queries.length; qi++) {
-          var found = await cloudSearch(queries[qi], 12);
+          var found = await cloudSearch(queries[qi], 12, { timeout: 4500, hedge: 1200, noExtras: true });
           var list = (found && found.items) || [];
           for (var i = 0; i < list.length; i++) {
-            if (list[i] && list[i].id && list[i].id !== track.youtube.id) return list[i];
+            if (isGoodAlternative(track, list[i])) return list[i];
           }
         }
         return null;
@@ -1121,10 +1215,14 @@
         title: title,
         channel: channel
       });
-      var res = await fetch('/api/alternatives?' + q.toString());
+      var res = await fetchTimeout('/api/alternatives?' + q.toString(), null, 8000);
       if (!res.ok) return null;
       var data = await res.json();
-      return (data.items && data.items[0]) || null;
+      var items = (data && data.items) || [];
+      for (var j = 0; j < items.length; j++) {
+        if (isGoodAlternative(track, items[j])) return items[j];
+      }
+      return null;
     } catch (e) {
       return null;
     }
@@ -1187,6 +1285,23 @@
     if (track.source === 'youtube') S.streamMode = true;
     applyTrackMeta();
     updateUI();
+    // Страховка от «вечной загрузки»: если за это время трек так и не
+    // заиграл (зависший запрос, молчащий сервер и т.п.) — ошибка и стоп.
+    var guard = setTimeout(function () {
+      if (token !== S.loadSeq || currentTrack() !== track) return;
+      S.loadSeq++;
+      S.starting = false;
+      S.playing = false;
+      S.ytMode = false;
+      clearTimeout(S.ytWatch); S.ytWatch = null;
+      clearInterval(S.ytPoll); S.ytPoll = null;
+      stopStream();
+      S.streamMode = false;
+      S.streamState = 'error';
+      S.loadNote = '';
+      showError('Долго не удаётся загрузить трек. Проверьте интернет и нажмите ▶, чтобы повторить.');
+      updateUI();
+    }, PLAY_GUARD_MS);
     try {
       if (ctx) {
         await ctx.resume().catch(function () {});
@@ -1210,6 +1325,15 @@
           if (token !== S.loadSeq || currentTrack() !== track) return;
           if (alt) {
             console.warn('Using playable alternative:', alt.id, alt.title);
+            var orig = {
+              id: track.youtube.id,
+              title: track.youtube.title,
+              channel: track.youtube.channel,
+              thumbnail: track.youtube.thumbnail,
+              durationSec: track.youtube.durationSec,
+              name: track.name,
+              alternativeOf: track.alternativeOf
+            };
             applyAlternative(track, alt);
             S.loadNote = 'загружаю альтернативную загрузку…';
             applyTrackMeta(); updateUI();
@@ -1218,17 +1342,37 @@
             } catch (e2) {
               if (e2 && e2.code === 'blocked') throw e2;
               alt = null;
+              // Возвращаем исходные данные трека, чтобы в плеере не осталось
+              // чужое название, если альтернатива не сработала.
+              track.youtube.id = orig.id;
+              track.youtube.title = orig.title;
+              track.youtube.channel = orig.channel;
+              track.youtube.thumbnail = orig.thumbnail;
+              track.youtube.durationSec = orig.durationSec;
+              track.name = orig.name;
+              if (orig.alternativeOf === undefined) {
+                try { delete track.alternativeOf; } catch (e3) {}
+              } else {
+                track.alternativeOf = orig.alternativeOf;
+              }
+              if (token !== S.loadSeq || currentTrack() !== track) return;
+              renderTrackInfo(); updateUI();
             }
           }
           if (!alt) {
             if (token !== S.loadSeq || currentTrack() !== track) return;
+            if (S.bgMode) {
+              // В фоновом режиме iPhone скрытый YouTube-плеер не запустится
+              // без жеста и не выживет при блокировке экрана — сразу ошибка.
+              throw new Error('stream');
+            }
             stopStream();
             S.streamMode = false;
             S.streamState = 'loading';
             S.loadNote = '';
             applyTrackMeta(); updateUI();
             try {
-              await playYouTube(track);
+              await playYouTube(track, token);
             } catch (ytErr) {
               throw new Error('stream');
             }
@@ -1257,6 +1401,7 @@
         }
       }
     } finally {
+      clearTimeout(guard);
       if (token === S.loadSeq) {
         S.starting = false;
         updateUI();
@@ -1275,6 +1420,8 @@
       return;
     }
     if (S.ytMode && S.ytPlayer && S.ytReady) {
+      clearTimeout(S.ytWatch); S.ytWatch = null;
+      S.offset = currentPos();
       try { S.ytPlayer.pauseVideo(); } catch (e) {}
       S.playing = false; S.streamState = 'paused'; applyTrackMeta(); updateUI(); updateMediaSession();
       return;
@@ -1619,7 +1766,7 @@
         return;
       }
       var params = new URLSearchParams({ q: query, limit: '40' });
-      var res = await fetch('/api/search?' + params.toString());
+      var res = await fetchTimeout('/api/search?' + params.toString(), null, 20000);
       var data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Ошибка поиска');
       S.results = data.items || [];
