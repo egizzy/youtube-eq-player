@@ -39,7 +39,7 @@
     seek: $('seek'), curTime: $('curTime'), durTime: $('durTime'), outTime: $('outTime'),
     playBtn: $('playBtn'), prevBtn: $('prevBtn'), nextBtn: $('nextBtn'), stopBtn: $('stopBtn'),
     resetSound: $('resetSound'),
-    speed: $('speed'), speedNumber: $('speedNumber'),
+    speed: $('speed'), speedNumber: $('speedNumber'), speedVal: $('speedVal'),
     volume: $('volume'), volumeVal: $('volumeVal'),
     bandCount: $('bandCount'), eqSub: $('eqSub'), preset: $('preset'),
     eqBands: $('eqBands'), eqCard: document.querySelector('.eq-card'),
@@ -1726,6 +1726,14 @@
   }
 
   function playResult(item) {
+    // Если трек уже есть в очереди — просто переключаемся на него,
+    // чтобы история и кнопки «назад/вперёд» не заполнялись копиями.
+    for (var i = 0; i < S.tracks.length; i++) {
+      if (S.tracks[i].youtube && S.tracks[i].youtube.id === item.id) {
+        selectTrack(i, true);
+        return;
+      }
+    }
     S.tracks.push(makeTrack(item));
     selectTrack(S.tracks.length - 1, true);
   }
@@ -1749,13 +1757,25 @@
     setStatus('В очереди ' + S.tracks.length + ' треков');
   }
 
+  function showView(id) {
+    ['searchCard', 'historyCard'].forEach(function (pid) {
+      var el = document.getElementById(pid);
+      if (el) el.classList.toggle('hidden', pid !== id);
+    });
+    Array.prototype.forEach.call(document.querySelectorAll('[data-view]'), function (btn) {
+      btn.classList.toggle('active', btn.getAttribute('data-view') === id);
+    });
+    if (id === 'historyCard') renderHistory();
+  }
+
   async function runSearch(query) {
     query = String(query || '').trim();
     if (!query) return;
+    showView('searchCard');
     setStatus('Ищу…');
     els.results.innerHTML = '';
     S.results = [];
-    els.queueAllBtn.classList.add('hidden');
+    if (els.queueAllBtn) els.queueAllBtn.classList.add('hidden');
     try {
       await detectBackend();
       if (S.cloud) {
@@ -1810,17 +1830,11 @@
       play.textContent = '▶';
       play.title = 'Слушать';
       play.addEventListener('click', function () { playResult(item); });
-      var add = document.createElement('button');
-      add.type = 'button';
-      add.textContent = '+';
-      add.title = 'Добавить в очередь';
-      add.addEventListener('click', function () { addToQueue(item); });
       actions.appendChild(play);
-      actions.appendChild(add);
       li.appendChild(actions);
       els.results.appendChild(li);
     });
-    if (S.results.length) els.queueAllBtn.classList.remove('hidden');
+    if (S.results.length && els.queueAllBtn) els.queueAllBtn.classList.remove('hidden');
   }
 
   function initStatus() {
@@ -1849,7 +1863,7 @@
     });
   }
 
-  els.fileInput.addEventListener('change', function (e) {
+  els.fileInput && els.fileInput.addEventListener('change', function (e) {
     var files = Array.prototype.slice.call(e.target.files || []);
     e.target.value = '';
     if (!files.length) return;
@@ -1901,10 +1915,11 @@
   }
 
   function buildBands() {
+    if (!els.eqBands) return;
     els.eqBands.innerHTML = '';
     S.bandInputs = [];
     S.bandVals = [];
-    els.eqSub.textContent = S.bandCount + ' полос · −12…+12 дБ · лимитер включён';
+    if (els.eqSub) els.eqSub.textContent = S.bandCount + ' полос · −12…+12 дБ · лимитер включён';
 
     S.bandFreqs.forEach(function (f, i) {
       var band = document.createElement('div');
@@ -1936,7 +1951,7 @@
         if (S.restoring) return;
         S.eq[i] = Number(input.value);
         S.preset = 'custom';
-        els.preset.value = 'custom';
+        if (els.preset) els.preset.value = 'custom';
         val.textContent = fmtDb(S.eq[i]);
         applyAudioSettings();
         saveSettings();
@@ -1996,17 +2011,17 @@
     var t = currentTrack();
     els.cover.innerHTML = '';
     if (!t) {
-      els.trackName.textContent = 'Трек не загружен';
-      els.trackMeta.textContent = 'Найдите трек выше или загрузите файл';
+      els.trackName.textContent = 'Трек не выбран';
+      els.trackMeta.textContent = 'Найдите трек и нажмите ▶';
       els.trackMeta.classList.remove('error', 'loading');
-      els.sourceBadge.textContent = '';
+      if (els.sourceBadge) els.sourceBadge.textContent = '';
       els.cover.textContent = '♪';
-      document.title = 'Музыкальный плеер — поиск YouTube, EQ, скорость';
+      document.title = 'Музыка — поиск и история';
       renderMini();
       return;
     }
     els.trackName.textContent = t.name;
-    els.sourceBadge.textContent = t.source === 'youtube' ? 'YouTube' : 'файл';
+    if (els.sourceBadge) els.sourceBadge.textContent = t.source === 'youtube' ? 'YouTube' : 'файл';
     var b = t.buffer;
     if (t.source === 'youtube') {
       if (t.youtube.thumbnail) {
@@ -2026,11 +2041,12 @@
         : 'файл';
       els.cover.textContent = '♪';
     }
-    document.title = t.name + ' — YouTube EQ';
+    document.title = t.name + ' — Музыка';
     renderMini();
   }
 
   function renderQueue() {
+    if (!els.playlist) return;
     els.playlist.innerHTML = '';
     if (S.tracks.length < 2) { els.playlist.classList.add('hidden'); return; }
     els.playlist.classList.remove('hidden');
@@ -2048,8 +2064,9 @@
   }
 
   function renderControlValues() {
-    els.speedNumber.value = S.speed.toFixed(2);
-    els.volumeVal.textContent = Math.round(S.volume * 100) + '%';
+    if (els.speedNumber) els.speedNumber.value = S.speed.toFixed(2);
+    if (els.speedVal) els.speedVal.textContent = String(Number(S.speed.toFixed(2))) + '×';
+    if (els.volumeVal) els.volumeVal.textContent = Math.round(S.volume * 100) + '%';
     S.bandVals.forEach(function (v, i) { v.textContent = fmtDb(S.eq[i] || 0); });
     Array.prototype.forEach.call(document.querySelectorAll('[data-speed]'), function (btn) {
       btn.className = Math.abs(Number(btn.getAttribute('data-speed')) - S.speed) < 0.005 ? 'active' : '';
@@ -2057,11 +2074,11 @@
   }
 
   function syncControls() {
-    els.speed.value = S.speed;
-    els.speedNumber.value = S.speed.toFixed(2);
-    els.volume.value = Math.round(S.volume * 100);
-    els.bandCount.value = String(S.bandCount);
-    els.preset.value = S.preset;
+    if (els.speed) els.speed.value = S.speed;
+    if (els.speedNumber) els.speedNumber.value = S.speed.toFixed(2);
+    if (els.volume) els.volume.value = Math.round(S.volume * 100);
+    if (els.bandCount) els.bandCount.value = String(S.bandCount);
+    if (els.preset) els.preset.value = S.preset;
     S.bandInputs.forEach(function (inp, i) { inp.value = S.eq[i] || 0; });
     renderControlValues();
   }
@@ -2071,7 +2088,7 @@
     S.eq = presetForCount(name, S.bandCount);
     S.preset = name;
     S.bandInputs.forEach(function (inp, i) { inp.value = S.eq[i]; });
-    els.preset.value = name;
+    if (els.preset) els.preset.value = name;
     renderControlValues();
     applyAudioSettings();
     saveSettings();
@@ -2108,7 +2125,6 @@
       var d = JSON.parse(raw);
       if (typeof d.speed === 'number') S.speed = clamp(d.speed, 0.25, 3);
       if (typeof d.volume === 'number') S.volume = clamp(d.volume, 0, 1);
-      if (typeof d.bgMode === 'boolean') S.bgMode = d.bgMode;
       if (FREQ_SETS[d.bandCount]) {
         S.bandCount = d.bandCount;
         S.bandFreqs = FREQ_SETS[d.bandCount].slice();
@@ -2288,7 +2304,7 @@
     e.preventDefault();
     runSearch(els.searchInput.value);
   });
-  els.queueAllBtn.addEventListener('click', queueAllResults);
+  if (els.queueAllBtn) els.queueAllBtn.addEventListener('click', queueAllResults);
   if (els.clearHistoryBtn) els.clearHistoryBtn.addEventListener('click', clearHistory);
   els.playBtn.addEventListener('click', togglePlay);
   els.prevBtn.addEventListener('click', function () { stepTrack(-1); });
@@ -2306,71 +2322,62 @@
     });
   }
 
-  // Мобильная навигация по разделам.
-  var sectionButtons = Array.prototype.slice.call(document.querySelectorAll('[data-goto]'));
-  sectionButtons.forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var target = document.getElementById(btn.getAttribute('data-goto'));
-      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    });
+  // Переключение «Поиск / История». Плеер всегда виден снизу,
+  // отдельной вкладки и прокрутки страницы нет.
+  Array.prototype.forEach.call(document.querySelectorAll('[data-view]'), function (btn) {
+    btn.addEventListener('click', function () { showView(btn.getAttribute('data-view')); });
   });
-  if (sectionButtons.length && 'IntersectionObserver' in window) {
-    var navMap = {};
-    sectionButtons.forEach(function (b) { navMap[b.getAttribute('data-goto')] = b; });
-    var navObserver = new IntersectionObserver(function (entries) {
-      entries.forEach(function (en) {
-        if (!en.isIntersecting) return;
-        sectionButtons.forEach(function (b) {
-          b.classList.toggle('active', b === navMap[en.target.id]);
-        });
-      });
-    }, { rootMargin: '-15% 0px -70% 0px', threshold: 0 });
-    sectionButtons.forEach(function (b) {
-      var el = document.getElementById(b.getAttribute('data-goto'));
-      if (el) navObserver.observe(el);
+
+  if (els.resetSound) {
+    els.resetSound.addEventListener('click', function () {
+      S.speed = 1;
+      syncControls(); reanchor(); updateUI(); saveSettings();
     });
   }
-
-  els.resetSound.addEventListener('click', function () {
-    S.speed = 1;
-    syncControls(); reanchor(); updateUI(); saveSettings();
-  });
 
   els.speed.addEventListener('input', function () {
     if (S.restoring) return;
     S.speed = clamp(Number(els.speed.value), 0.25, 3);
     renderControlValues(); reanchor(); updateUI(); saveSettings();
   });
-  els.speedNumber.addEventListener('change', function () {
-    if (S.restoring) return;
-    var v = Number(els.speedNumber.value);
-    if (!isFinite(v)) { syncControls(); return; }
-    S.speed = clamp(v, 0.25, 3);
-    syncControls(); reanchor(); updateUI(); saveSettings();
-  });
+  if (els.speedNumber) {
+    els.speedNumber.addEventListener('change', function () {
+      if (S.restoring) return;
+      var v = Number(els.speedNumber.value);
+      if (!isFinite(v)) { syncControls(); return; }
+      S.speed = clamp(v, 0.25, 3);
+      syncControls(); reanchor(); updateUI(); saveSettings();
+    });
+  }
   Array.prototype.forEach.call(document.querySelectorAll('[data-speed]'), function (btn) {
     btn.addEventListener('click', function () {
       S.speed = clamp(Number(btn.getAttribute('data-speed')), 0.25, 3);
       syncControls(); reanchor(); updateUI(); saveSettings();
     });
   });
-  els.volume.addEventListener('input', function () {
-    if (S.restoring) return;
-    S.volume = Number(els.volume.value) / 100;
-    renderControlValues(); applyAudioSettings();
-    if (S.ytMode && S.ytPlayer && S.ytReady) { try { S.ytPlayer.setVolume(Math.round(S.volume * 100)); } catch (e) {} }
-    saveSettings();
-  });
+  if (els.volume) {
+    els.volume.addEventListener('input', function () {
+      if (S.restoring) return;
+      S.volume = Number(els.volume.value) / 100;
+      renderControlValues(); applyAudioSettings();
+      if (S.ytMode && S.ytPlayer && S.ytReady) { try { S.ytPlayer.setVolume(Math.round(S.volume * 100)); } catch (e) {} }
+      saveSettings();
+    });
+  }
 
-  els.bandCount.addEventListener('change', function () {
-    if (S.restoring) return;
-    changeBandCount(Number(els.bandCount.value));
-  });
-  els.preset.addEventListener('change', function () {
-    if (S.restoring) return;
-    applyPreset(els.preset.value);
-  });
-  els.resetEq.addEventListener('click', function () { applyPreset('flat'); });
+  if (els.bandCount) {
+    els.bandCount.addEventListener('change', function () {
+      if (S.restoring) return;
+      changeBandCount(Number(els.bandCount.value));
+    });
+  }
+  if (els.preset) {
+    els.preset.addEventListener('change', function () {
+      if (S.restoring) return;
+      applyPreset(els.preset.value);
+    });
+  }
+  if (els.resetEq) els.resetEq.addEventListener('click', function () { applyPreset('flat'); });
 
   els.seek.addEventListener('pointerdown', function () { if (!S.restoring) scrubbing = true; });
   els.seek.addEventListener('input', function () {
@@ -2413,7 +2420,9 @@
     updateMediaSession();
   });
 
-  els.helpBtn.addEventListener('click', function () { els.helpBox.classList.toggle('hidden'); });
+  if (els.helpBtn && els.helpBox) {
+    els.helpBtn.addEventListener('click', function () { els.helpBox.classList.toggle('hidden'); });
+  }
 
   // --- PWA ----------------------------------------------------------------
 
@@ -2429,8 +2438,10 @@
       try { await deferredPrompt.userChoice; } catch (e) {}
       deferredPrompt = null;
       els.installBanner.classList.add('hidden');
-    } else {
+    } else if (els.helpBox) {
       els.helpBox.classList.remove('hidden');
+    } else {
+      alert('Откройте меню браузера и выберите «Установить на экран» или «На домашний экран».');
     }
   });
   els.closeBanner.addEventListener('click', function () { els.installBanner.classList.add('hidden'); });

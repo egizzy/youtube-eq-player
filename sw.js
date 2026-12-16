@@ -1,9 +1,9 @@
-const CACHE = 'yt-eq-player-v24';
+const CACHE = 'yt-eq-player-v25';
 const ASSETS = [
   './',
   './index.html',
-  './styles.css?v=24',
-  './app.js?v=24',
+  './styles.css?v=25',
+  './app.js?v=25',
   './manifest.json',
   './icon-192.png',
   './icon-512.png'
