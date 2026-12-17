@@ -35,7 +35,8 @@
     searchStatus: $('searchStatus'), results: $('results'), queueAllBtn: $('queueAllBtn'),
     historyItems: $('historyItems'), clearHistoryBtn: $('clearHistoryBtn'),
     jamItems: $('jamItems'), jamStatus: $('jamStatus'), jamSeed: $('jamSeed'),
-    jamRefresh: $('jamRefresh'), jamPlayAll: $('jamPlayAll'),
+    jamRefresh: $('jamRefresh'), jamPlayAll: $('jamPlayAll'), jamStop: $('jamStop'),
+    jamHint: $('jamHint'), jamCard: $('jamCard'),
     fileInput: $('fileInput'), trackName: $('trackName'), trackMeta: $('trackMeta'),
     cover: $('cover'), sourceBadge: $('sourceBadge'), playlist: $('playlist'),
     seek: $('seek'), curTime: $('curTime'), durTime: $('durTime'), outTime: $('outTime'),
@@ -64,7 +65,7 @@
     bandInputs: [], bandVals: [],
     results: [], history: [], hostHealth: {},
     // Джем: рекомендации по последним прослушанным трекам.
-    jam: { items: [], seeds: [], loading: false, active: false, builtFor: '', failed: false },
+    jam: { items: [], seeds: [], loading: false, active: false, starting: false, startSeq: 0, builtFor: '', failed: false, refilling: false },
     restoring: true,
     ytPlayer: null, ytMode: false, ytReady: false, ytPoll: null, ytWatch: null,
     audio: null, audioNode: null, streamMode: false,
@@ -1556,7 +1557,8 @@
         durationSec: Number(item.durationSec) || 0,
         thumbnail: item.thumbnail || '',
         views: Number(item.views) || 0,
-        region: item.region || ''
+        region: item.region || '',
+        artist: item.artist || ''
       }
     };
   }
@@ -1580,6 +1582,7 @@
           thumbnail: String(h.thumbnail || ''),
           views: Number(h.views) || 0,
           region: String(h.region || ''),
+          artist: String(h.artist || ''),
           playedAt: Number(h.playedAt) || 0
         };
       }).slice(0, HISTORY_MAX);
@@ -1617,6 +1620,7 @@
       thumbnail: item.thumbnail || (existing && existing.thumbnail) || '',
       views: Number(item.views) || (existing && existing.views) || 0,
       region: item.region || (existing && existing.region) || '',
+      artist: item.artist || (existing && existing.artist) || '',
       playedAt: Date.now()
     });
     if (S.history.length > HISTORY_MAX) S.history.length = HISTORY_MAX;
@@ -1636,7 +1640,8 @@
       durationSec: Number(t.youtube.durationSec) || 0,
       thumbnail: t.youtube.thumbnail || '',
       views: Number(t.youtube.views) || 0,
-      region: t.youtube.region || ''
+      region: t.youtube.region || '',
+      artist: t.youtube.artist || ''
     });
   }
 
@@ -1644,6 +1649,7 @@
     S.history = S.history.filter(function (h) { return h.id !== id; });
     saveHistory();
     renderHistory();
+    if (S.jam.active && !S.history.length) stopJam(); else updateJamButtons();
   }
 
   function clearHistory() {
@@ -1652,6 +1658,7 @@
     S.history = [];
     saveHistory();
     renderHistory();
+    if (S.jam.active) stopJam(); else updateJamButtons();
   }
 
   function renderHistory() {
@@ -1851,8 +1858,40 @@
     return String(name || '').replace(/\s*-\s*Topic\s*$/i, '').trim();
   }
 
+  // Каналы-лейблы и сборники («Ultra Records», «... VEVO»): по ним искать
+  // «другие треки исполнителя» нельзя — там будет случайная музыка.
+  function isLabelChannel(name) {
+    return /(?:^|\s)(?:records?|music|group|vevo|official|tv|media|entertainment|productions?|label|studio)$/i.test(artistOf(name));
+  }
+
+  // Исполнитель трека: из подсказки, из канала или из названия «Артист - Трек».
+  function seedArtist(seed) {
+    var a = artistOf(seed && seed.artist);
+    if (a) return a;
+    return trackArtist(seed);
+  }
+
+  // Реальный исполнитель конкретного трека. Если канал — лейбл/сборник
+  // («Ultra Records», «Disciple», «...VEVO»), берём артиста из названия.
+  function trackArtist(item) {
+    var ch = artistOf(item && item.channel);
+    var m = String((item && item.title) || '').match(/^(.{2,48}?)\s+[-–—]\s+/);
+    var prefix = m ? m[1].trim() : '';
+    if (ch && !isLabelChannel(ch)) {
+      if (!prefix) return ch;
+      var a = ch.toLowerCase();
+      var p = prefix.toLowerCase();
+      if (p.indexOf(a) >= 0 || a.indexOf(p) >= 0) return ch;
+      var words = a.split(/[^0-9a-zа-яё]+/i).filter(function (w) { return w.length >= 3; });
+      if (words.some(function (w) { return p.indexOf(w) >= 0; })) return ch;
+      return prefix;
+    }
+    if (prefix) return prefix;
+    return ch;
+  }
+
   function artistTokens(name) {
-    return artistOf(name).toLowerCase().split(/[^0-9a-zа-яё]+/i).filter(function (w) { return w.length >= 3; });
+    return String(name || '').toLowerCase().split(/[^0-9a-zа-яё]+/i).filter(function (w) { return w.length >= 3; });
   }
 
   // Насколько кандидат похож на исполнителя исходного трека.
@@ -1877,33 +1916,186 @@
     return (d.items || []).map(function (x) { return recItem(x, x.region || ''); }).filter(Boolean);
   }
 
-  // Для одного трека: рекомендации YouTube, отфильтрованные по исполнителю,
-  // плюс поиск по этому же исполнителю (как «похожая музыка» в Яндекс/YouTube).
-  async function collectForSeed(seed) {
-    var res = await Promise.all([
-      fetchRelated(seed.id).catch(function () { return []; }),
-      searchItems(artistOf(seed.channel) || seed.title || '', 16).catch(function () { return []; })
-    ]);
-    var recs = res[0], searched = res[1];
-    var artist = artistOf(seed.channel);
-    var tokens = artistTokens(seed.channel);
-    var out = [], seen = {};
-    seen[seed.id] = 1;
-    recs.forEach(function (it) {
-      if (!it || !it.id || seen[it.id]) return;
-      if (artistMatch(it, artist, tokens) > 0) { seen[it.id] = 1; out.push(it); }
+  // --- Радио «Джем»: рекомендации + похожие исполнители --------------------
+  // Как автовоспроизведение в YouTube: берём рекомендации самого YouTube,
+  // отбрасываем длинные миксы/подкасты/стримы, а затем «идём по цепочке» —
+  // от похожих треков других исполнителей берём их рекомендации. В итоге
+  // в подборке и сам исполнитель, и много похожих, но разных артистов.
+
+  function musicSignal(item) {
+    var hay = String(item.channel || '') + ' ' + String(item.title || '');
+    return /(?:-\s*topic\b|vevo\b|official\s+(?:audio|video|music\s+video|lyric|visuali[sz]er|live)|lyrics?\b|visuali[sz]er|\(audio\)|official\s+audio|\baudio\s*$|\brecords?\b|\bmusic\b|\bost\b|soundtrack|\bremix\b|\bfeat\.?\b|\bft\.?\b|\bmixtape\b)/i.test(hay);
+  }
+
+  // Интервью, реакции, обзоры и прочие «говорящие» ролики — не музыка.
+  function isTalkNoise(item) {
+    var title = String((item && item.title) || '');
+    var channel = String((item && item.channel) || '');
+    if (/\b(?:with|podcast|show|talks?|radio)\b/i.test(channel)) return true;
+    return /\b(interview|interviews|podcast|reacts?|reaction|reactions|review|reviews|ama|vlog|unboxing|tutorial|masterclass|gameplay|walkthrough|trailer|teaser|documentary|behind the scenes|making (?:a|the|of) (?:beat|song|track|music)|sound design(?:ing)?|how to (?:sound|make|produce|mix|master|create|build|record|get)|q\s*&\s*a|talk show|news)\b/i.test(title + ' ' + channel) ||
+      /@.*\b(?:tour|concert|festival)\b/i.test(title);
+  }
+
+  function channelKey(name) {
+    return artistOf(name).toLowerCase();
+  }
+
+  function newPool() { return { map: {}, list: [] }; }
+
+  function poolAdd(pool, item, weight, from0) {
+    if (!item || !item.id || weight <= 0) return;
+    var p = pool.map[item.id];
+    if (!p) {
+      p = { item: item, score: 0 };
+      pool.map[item.id] = p;
+      pool.list.push(p);
+    }
+    p.score += weight;
+    if (from0) p.from0 = true;
+  }
+
+  // Собирает пул рекомендаций по одному или нескольким «зерновым» трекам.
+  async function collectRadio(seeds) {
+    var pool = newPool();
+    var phase1 = await Promise.all(seeds.map(function (seed) {
+      return Promise.all([
+        fetchRelated(seed.id).catch(function () { return []; }),
+        searchItems(seedArtist(seed) || seed.title || '', 14).catch(function () { return []; })
+      ]).then(function (r) { return { seed: seed, recs: r[0], searched: r[1] }; });
+    }));
+
+    phase1.forEach(function (p, si) {
+      var seed = p.seed;
+      var artist = seedArtist(seed);
+      var tokens = artistTokens(artist);
+      // 1) Рекомендации YouTube к этому треку (порядок YouTube = релевантность).
+      p.recs.forEach(function (it, pos) {
+        if (!it || !it.id || it.id === seed.id) return;
+        var dur = it.durationSec || 0;
+        if (dur > 1200) return;
+        var am = artistMatch(it, artist, tokens);
+        var ok = !isTalkNoise(it) && (am > 0 || musicSignal(it));
+        if (!ok) return;
+        if (!it.artist) it.artist = trackArtist(it);
+        poolAdd(pool, it, (am > 0 ? 3 : 1.6) / (1 + pos * 0.12), si === 0);
+      });
+      // 2) Другие треки этого же исполнителя.
+      p.searched.forEach(function (it, idx) {
+        if (!it || !it.id || it.id === seed.id) return;
+        if (isTalkNoise(it)) return;
+        if (!artistMatch(it, artist, tokens) && !musicSignal(it)) return;
+        if (!it.artist) it.artist = trackArtist(it);
+        poolAdd(pool, it, 2.2 / (1 + idx * 0.07), si === 0);
+      });
     });
-    searched.forEach(function (it) {
-      if (!it || !it.id || seen[it.id]) return;
-      seen[it.id] = 1; out.push(it);
+
+    // 3) «Мосты»: похожие треки других исполнителей из уже собранного пула.
+    var seedArtists = seeds.map(function (s) { return seedArtist(s).toLowerCase(); });
+    var bridgeCandidates = pool.list.slice().sort(function (a, b) {
+      var pa = /-\s*topic$/i.test(a.item.channel || '') ? 2 : (/vevo|records/i.test(a.item.channel || '') ? 1 : 0);
+      var pb = /-\s*topic$/i.test(b.item.channel || '') ? 2 : (/vevo|records/i.test(b.item.channel || '') ? 1 : 0);
+      return (pb - pa) || (b.score - a.score);
     });
-    if (!out.length) {
-      // Совсем ничего не совпало — берём рекомендации YouTube как есть.
-      recs.forEach(function (it) {
-        if (it && it.id && !seen[it.id]) { seen[it.id] = 1; out.push(it); }
+    var bridges = [], usedCh = {};
+    bridgeCandidates.forEach(function (p) {
+      if (bridges.length >= 3) return;
+      var ck = String(p.item.artist || trackArtist(p.item) || '').toLowerCase();
+      if (!ck || usedCh[ck] || isLabelChannel(ck)) return;
+      var same = seedArtists.some(function (a) {
+        if (!a) return false;
+        return a === ck || a.indexOf(ck) >= 0 || ck.indexOf(a) >= 0;
+      });
+      if (same) return;
+      usedCh[ck] = 1;
+      bridges.push(p.item);
+    });
+
+    // 4) Рекомендации этих «мостов» — так в подборку попадают новые исполнители.
+    if (bridges.length) {
+      var lists = await Promise.all(bridges.map(function (b) {
+        return fetchRelated(b.id).catch(function () { return []; });
+      }));
+      lists.forEach(function (items, bi) {
+        var b = bridges[bi];
+        var artist = seedArtist({ artist: b.artist, channel: b.channel, title: b.title });
+        var tokens = artistTokens(artist);
+        items.forEach(function (it, pos) {
+          if (!it || !it.id || pos > 12) return;
+          var dur = it.durationSec || 0;
+          if (dur > 1200) return;
+          if (isTalkNoise(it)) return;
+          var am = artistMatch(it, artist, tokens);
+          var ok = am > 0 || musicSignal(it);
+          if (!ok) return;
+          if (!it.artist) it.artist = trackArtist(it);
+          poolAdd(pool, it, (am > 0 ? 2.2 : 1.3) / (1 + pos * 0.12 + bi * 0.08), false);
+        });
       });
     }
-    return out.slice(0, 22);
+    return pool;
+  }
+
+  // Превращает пул в аккуратный список: не больше 3 треков одного канала,
+  // сверху — по последнему треку, ниже — «Для вас».
+  // Название без скобок, «Official Video», «feat.» и т.п. — чтобы отсечь
+  // перезаливы одного и того же трека с разных каналов.
+  function titleKey(title) {
+    return String(title || '').toLowerCase()
+      .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
+      .replace(/\b(official|video|music|lyric|lyrics|visuali[sz]er|audio|hd|hq|mv|live|remix|feat|ft|with)\b/g, ' ')
+      .replace(/[^0-9a-zа-яё]+/gi, ' ')
+      .trim()
+      .split(/\s+/).filter(function (w) { return w.length >= 3; }).join(' ');
+  }
+
+  function similarTitles(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    var wa = a.split(' '), wb = b.split(' ');
+    var setB = {};
+    wb.forEach(function (w) { setB[w] = 1; });
+    var hit = 0;
+    wa.forEach(function (w) { if (setB[w]) hit++; });
+    var min = Math.min(wa.length, wb.length);
+    if (!min) return false;
+    return hit / min >= 0.6 && (hit >= 2 || (min === 1 && hit === 1));
+  }
+
+  function poolToJamItems(pool, seeds, exclude) {
+    var items = pool.list.slice().sort(function (a, b) { return b.score - a.score; });
+    var outA = [], outB = [], chCount = {}, byChannel = {}, kept = [];
+    items.forEach(function (p) {
+      var it = p.item;
+      if (!it || !it.id || exclude[it.id]) return;
+      var ck = String(it.artist || trackArtist(it) || it.id).toLowerCase();
+      if ((chCount[ck] || 0) >= 3) return;
+      // Не больше 3 треков с одного канала, даже если это лейбл с разными артистами.
+      var chk = String(it.channel || '').toLowerCase();
+      if (chk && (byChannel[chk] || 0) >= 3) return;
+      // Один и тот же трек не повторяем (перезаливы, lyrics-видео и т.п.).
+      var tk = titleKey(it.title);
+      if (tk && kept.some(function (k) { return similarTitles(k, tk); })) return;
+      var target = null;
+      if (p.from0 && outA.length < 14) {
+        target = outA;
+        it.from = 0;
+      } else if (outB.length < 26) {
+        target = outB;
+        it.from = 1;
+      }
+      if (!target) return;
+      chCount[ck] = (chCount[ck] || 0) + 1;
+      if (chk) byChannel[chk] = (byChannel[chk] || 0) + 1;
+      if (tk) kept.push(tk);
+      target.push(it);
+    });
+    return outA.concat(outB);
+  }
+
+  function historyIds() {
+    var hist = {};
+    S.history.forEach(function (h) { if (h && h.id) hist[h.id] = 1; });
+    return hist;
   }
 
   async function buildJam() {
@@ -1919,38 +2111,17 @@
       return;
     }
     S.jam.loading = true;
-    setJamStatus('Подбираю треки по истории…');
+    setJamStatus('Подбираю треки: похожие и новых исполнителей…');
     renderJam();
-    var hist = {};
-    S.history.forEach(function (h) { hist[h.id] = 1; });
     try {
       await detectBackend();
       if (els.searchEngine && !els.searchEngine.textContent) els.searchEngine.textContent = S.cloud ? 'облако · Invidious' : 'ytdl-core';
       if (S.cloud) loadCloudExtras();
-      var per = await Promise.all(seeds.map(function (s) { return collectForSeed(s); }));
-      var used = {};
-      var groups = per.map(function (items, si) {
-        return items.filter(function (it) {
-          if (!it || !it.id || hist[it.id] || used[it.id]) return false;
-          used[it.id] = 1;
-          it.from = si;
-          return true;
-        });
-      });
-      var merged = groups[0].slice(0, 16);
-      // Остальные подборки перемешиваем между собой, чтобы выдача была разнообразнее.
-      var rest = [];
-      var maxLen = 0;
-      groups.slice(1).forEach(function (g) { if (g.length > maxLen) maxLen = g.length; });
-      for (var i = 0; i < maxLen; i++) {
-        for (var g = 1; g < groups.length; g++) {
-          if (groups[g][i]) rest.push(groups[g][i]);
-        }
-      }
-      S.jam.items = merged.concat(rest.slice(0, 24));
+      var pool = await collectRadio(seeds);
+      S.jam.items = poolToJamItems(pool, seeds, historyIds());
       S.jam.failed = !S.jam.items.length;
       setJamStatus(S.jam.items.length
-        ? 'Найдено ' + S.jam.items.length + ' рекомендаций' + (S.jam.active ? ' · джем играет' : '')
+        ? 'Треков в джеме: ' + S.jam.items.length
         : 'Пока не удалось подобрать похожие треки. Нажмите «Обновить».');
     } catch (e) {
       S.jam.items = [];
@@ -1961,12 +2132,22 @@
     renderJam();
   }
 
+  // Окно джема: пока выключен — только кнопка «Включить джем»; при включении
+  // окно сжимается в строку, а список рекомендаций разворачивается.
   function updateJamButtons() {
-    if (els.jamPlayAll) els.jamPlayAll.disabled = S.jam.loading || !S.jam.items.length;
-    if (els.jamRefresh) els.jamRefresh.disabled = S.jam.loading || !S.history.length;
+    var hasSeeds = !!(S.history && S.history.length);
+    if (els.jamCard) els.jamCard.classList.toggle('jam-on', !!(S.jam.active || S.jam.loading || S.jam.starting));
+    if (els.jamPlayAll) els.jamPlayAll.disabled = S.jam.loading || !hasSeeds;
+    if (els.jamRefresh) els.jamRefresh.disabled = S.jam.loading || !hasSeeds;
+    if (els.jamHint) {
+      els.jamHint.textContent = hasSeeds
+        ? 'Похожие треки и новые исполнители по вашей истории'
+        : 'Включите пару треков в поиске — и джем подберёт похожие';
+    }
   }
 
   function markJamActive() {
+    updateJamButtons();
     if (!els.jamItems) return;
     var cur = currentTrack();
     var id = cur && cur.youtube ? cur.youtube.id : '';
@@ -2087,12 +2268,42 @@
 
   async function startJam() {
     if (S.jam.loading) return;
-    if (!S.jam.items.length) await buildJam();
-    if (!S.jam.items.length) return;
+    var seeds = jamSeeds();
+    if (!seeds.length) {
+      showView('searchCard');
+      if (els.searchInput) els.searchInput.focus();
+      return;
+    }
+    var token = ++S.jam.startSeq;
+    // Сразу разворачиваем окно: пока идёт подбор, виден статус загрузки.
+    S.jam.starting = true;
+    renderJam();
+    if (!S.jam.items.length || S.jam.builtFor !== seeds[0].id) {
+      await buildJam();
+    }
+    // Пока подбирали треки, пользователь мог нажать «Выключить».
+    if (token !== S.jam.startSeq) return;
+    S.jam.starting = false;
+    if (!S.jam.items.length) {
+      S.jam.active = false;
+      renderJam();
+      return;
+    }
     S.jam.active = true;
     S.tracks = S.jam.items.map(makeTrack);
     S.index = -1;
     selectTrack(0, true);
+  }
+
+  // «Выключить»: останавливаем воспроизведение и сворачиваем окно джема.
+  function stopJam() {
+    S.jam.startSeq++;
+    S.jam.starting = false;
+    var wasActive = S.jam.active;
+    S.jam.active = false;
+    if (wasActive) stop();
+    setJamStatus('');
+    renderJam();
   }
 
   // Когда джем доиграл очередь, берём рекомендации к последнему треку и продолжаем.
@@ -2108,11 +2319,16 @@
     var items = [];
     try {
       if (seedId) {
-        items = await collectForSeed({
+        var pool = await collectRadio([{
           id: seedId,
           channel: (last && last.youtube && last.youtube.channel) || '',
+          artist: (last && last.youtube && last.youtube.artist) || '',
           title: (last && last.youtube && last.youtube.title) || ''
-        });
+        }]);
+        var haveNow = {};
+        S.tracks.forEach(function (t) { if (t.youtube) haveNow[t.youtube.id] = 1; });
+        S.history.forEach(function (h) { if (h && h.id) haveNow[h.id] = 1; });
+        items = poolToJamItems(pool, [], haveNow);
       }
     } catch (e) {}
     S.jam.refilling = false;
@@ -2126,6 +2342,7 @@
       applyTrackMeta();
       updateUI();
       updateMediaSession();
+      renderJam();
       setJamStatus('Джем завершён. Нажмите «Обновить», чтобы подобрать новые треки.');
       return;
     }
@@ -2150,12 +2367,11 @@
     });
     if (id === 'historyCard') renderHistory();
     if (id === 'jamCard') {
-      renderJam();
       var seeds = jamSeeds();
       S.jam.seeds = seeds;
-      // Рекомендации пересобираем, если появился новый прослушанный трек.
-      if (!S.jam.loading && seeds.length && S.jam.builtFor !== seeds[0].id) buildJam();
-      else if (!S.jam.loading && !seeds.length) renderJam();
+      renderJam();
+      // Если джем включён, а в истории появился новый трек — пересобираем подборку.
+      if (S.jam.active && !S.jam.loading && seeds.length && S.jam.builtFor !== seeds[0].id) buildJam();
     }
   }
 
@@ -2407,7 +2623,7 @@
       els.trackMeta.classList.remove('error', 'loading');
       if (els.sourceBadge) els.sourceBadge.textContent = '';
       els.cover.textContent = '♪';
-      document.title = 'Музыка — поиск и история';
+      document.title = 'Музыка — поиск, джем и история';
       renderMini();
       return;
     }
@@ -2699,6 +2915,7 @@
   if (els.clearHistoryBtn) els.clearHistoryBtn.addEventListener('click', clearHistory);
   if (els.jamRefresh) els.jamRefresh.addEventListener('click', function () { buildJam(); });
   if (els.jamPlayAll) els.jamPlayAll.addEventListener('click', function () { startJam(); });
+  if (els.jamStop) els.jamStop.addEventListener('click', stopJam);
   els.playBtn.addEventListener('click', togglePlay);
   els.prevBtn.addEventListener('click', function () { stepTrack(-1); });
   els.nextBtn.addEventListener('click', function () { stepTrack(1); });

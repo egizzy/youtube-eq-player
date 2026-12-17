@@ -145,11 +145,75 @@ button { cursor: pointer; touch-action: manipulation; }
 
 /* --- Джем --------------------------------------------------------------- */
 
-.jam-head-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+.jam-card { gap: 0; }
+
+/* Окно джема: пока выключен — по центру крупная «кнопка включения». */
+.jam-hero {
+  flex: 1 1 auto; min-height: 0; overflow: hidden;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  text-align: center; gap: 14px; padding: 10px 4px;
+}
+.jam-disc {
+  width: 104px; height: 104px; border-radius: 50%; display: grid; place-items: center;
+  flex: 0 0 auto;
+  background: radial-gradient(circle at 35% 30%, #3a2a12, #1c1e25 70%);
+  border: 1px solid #343946; color: var(--accent); font-size: 44px;
+  box-shadow: 0 14px 40px rgba(0, 0, 0, .45), inset 0 0 0 10px #14161b;
+  transition: width .3s ease, height .3s ease, font-size .3s ease, box-shadow .3s ease;
+}
+.jam-hero-text h2 { margin: 0; font-size: 24px; letter-spacing: .2px; }
+.jam-hero-text p { margin: 6px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.45; max-width: 320px; }
+.jam-controls { display: flex; flex-direction: column; align-items: center; gap: 8px; flex: 0 0 auto; }
+.jam-start {
+  min-height: 46px; padding: 0 24px; border-radius: 999px; border: 0;
+  background: linear-gradient(145deg, var(--accent-2), var(--accent));
+  color: #201400; font-weight: 750; font-size: 14.5px;
+  box-shadow: 0 8px 24px rgba(255, 152, 0, .28);
+}
+.jam-start:active { transform: scale(.97); }
+.jam-start:disabled { opacity: .55; }
+
+.jam-card:not(.jam-on) #jamRefresh,
+.jam-card:not(.jam-on) #jamStop { display: none; }
+.jam-card:not(.jam-on) .jam-seed,
+.jam-card:not(.jam-on) .search-status,
+.jam-card:not(.jam-on) .jam-list-wrap { display: none; }
+
+/* Джем включён: окно сжимается в компактную строку, список разворачивается. */
+.jam-card.jam-on .jam-hero {
+  flex: 0 0 auto; flex-direction: row; justify-content: flex-start; text-align: left;
+  gap: 10px; padding: 0 0 2px; overflow: visible;
+}
+.jam-card.jam-on .jam-disc {
+  width: 40px; height: 40px; flex: 0 0 40px; font-size: 20px;
+  background: linear-gradient(145deg, var(--accent-2), var(--accent)); color: #201400;
+  box-shadow: none;
+}
+.jam-card.jam-on .jam-hero-text { flex: 1 1 auto; min-width: 0; }
+.jam-card.jam-on .jam-hero-text h2 { font-size: 16px; }
+.jam-card.jam-on .jam-hero-text p { display: none; }
+.jam-card.jam-on .jam-controls { flex-direction: row; gap: 6px; }
+.jam-card.jam-on #jamPlayAll { display: none; }
+
 .jam-seed {
   flex: 0 0 auto; margin-top: 8px; color: var(--muted); font-size: 11px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
+.jam-card.jam-on .search-status { margin-top: 4px; }
+
+.jam-list-wrap {
+  flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column;
+  animation: jam-unfold .34s ease both;
+}
+.jam-list-clip { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+@keyframes jam-unfold {
+  from { opacity: 0; clip-path: inset(0 0 100% 0); }
+  to { opacity: 1; clip-path: inset(0 0 0 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .jam-list-wrap { animation: none; }
+}
+
 .jam-items { margin-top: 4px; }
 .jam-section {
   margin: 12px 0 2px; padding-top: 8px; font-size: 12px; font-weight: 700;
@@ -290,6 +354,12 @@ input[type="range"]::-moz-range-thumb {
   .result-thumb { flex-basis: 62px; width: 62px; height: 38px; }
   .result-actions button { width: 42px; height: 38px; }
   .player-card { padding: 8px 10px; border-radius: 14px; }
+  .jam-disc { width: 88px; height: 88px; font-size: 38px; }
+  .jam-hero { gap: 12px; }
+  .jam-hero-text h2 { font-size: 21px; }
+  .jam-card.jam-on .jam-disc { width: 36px; height: 36px; flex-basis: 36px; font-size: 18px; }
+  .jam-card.jam-on .jam-controls { gap: 5px; }
+  .jam-card.jam-on .mini-btn { padding: 0 8px; min-height: 32px; font-size: 11.5px; }
   .cover { flex-basis: 42px; height: 42px; font-size: 22px; }
   .track-name { font-size: 13px; }
   .player-bottom { gap: 10px; }
