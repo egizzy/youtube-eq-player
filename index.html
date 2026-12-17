@@ -23,7 +23,7 @@
   <link rel="preconnect" href="https://yt-comp5.chocolatemoo53.com">
   <link rel="preconnect" href="https://yt-comp6.chocolatemoo53.com">
   <link rel="preconnect" href="https://i.ytimg.com">
-  <link rel="stylesheet" href="./styles.css?v=25">
+  <link rel="stylesheet" href="./styles.css?v=26">
 </head>
 <body>
   <div class="app">
@@ -46,6 +46,7 @@
     <main class="workspace">
       <nav class="view-tabs" aria-label="Разделы">
         <button type="button" data-view="searchCard" class="active">Поиск</button>
+        <button type="button" data-view="jamCard">Джем</button>
         <button type="button" data-view="historyCard">История</button>
       </nav>
 
@@ -56,6 +57,19 @@
         </form>
         <div id="searchStatus" class="search-status"></div>
         <ul id="results" class="results"></ul>
+      </section>
+
+      <section id="jamCard" class="view-panel jam-card hidden">
+        <div class="card-head">
+          <h2>Джем</h2>
+          <div class="jam-head-actions">
+            <button id="jamRefresh" class="mini-btn" type="button" title="Подобрать другие рекомендации">Обновить</button>
+            <button id="jamPlayAll" class="mini-btn accent" type="button">▶ Играть</button>
+          </div>
+        </div>
+        <div id="jamSeed" class="jam-seed">Рекомендации по трекам из истории</div>
+        <div id="jamStatus" class="search-status"></div>
+        <div id="jamItems" class="results jam-items"></div>
       </section>
 
       <section id="historyCard" class="view-panel library-card hidden">
@@ -102,6 +116,6 @@
     </section>
   </div>
 
-  <script src="./app.js?v=25"></script>
+  <script src="./app.js?v=26"></script>
 </body>
 </html>

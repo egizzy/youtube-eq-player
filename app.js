@@ -34,6 +34,8 @@
     searchForm: $('searchForm'), searchInput: $('searchInput'), searchEngine: $('searchEngine'),
     searchStatus: $('searchStatus'), results: $('results'), queueAllBtn: $('queueAllBtn'),
     historyItems: $('historyItems'), clearHistoryBtn: $('clearHistoryBtn'),
+    jamItems: $('jamItems'), jamStatus: $('jamStatus'), jamSeed: $('jamSeed'),
+    jamRefresh: $('jamRefresh'), jamPlayAll: $('jamPlayAll'),
     fileInput: $('fileInput'), trackName: $('trackName'), trackMeta: $('trackMeta'),
     cover: $('cover'), sourceBadge: $('sourceBadge'), playlist: $('playlist'),
     seek: $('seek'), curTime: $('curTime'), durTime: $('durTime'), outTime: $('outTime'),
@@ -61,6 +63,8 @@
     eq: FREQ_SETS[10].map(function () { return 0; }),
     bandInputs: [], bandVals: [],
     results: [], history: [], hostHealth: {},
+    // Джем: рекомендации по последним прослушанным трекам.
+    jam: { items: [], seeds: [], loading: false, active: false, builtFor: '', failed: false },
     restoring: true,
     ytPlayer: null, ytMode: false, ytReady: false, ytPoll: null, ytWatch: null,
     audio: null, audioNode: null, streamMode: false,
@@ -1461,6 +1465,8 @@
     stopAll();
     if (S.index >= 0 && S.index < S.tracks.length - 1) {
       selectTrack(S.index + 1, true);
+    } else if (S.jam.active) {
+      jamContinue();
     } else {
       S.offset = 0;
       updateUI();
@@ -1523,6 +1529,7 @@
     renderTrackInfo();
     renderQueue();
     renderHistory();
+    markJamActive();
     updateUI();
     updateMediaSession();
     if (autoplay) play();
@@ -1714,6 +1721,7 @@
       if (S.history[i].id === id) { item = S.history[i]; break; }
     }
     if (!item) return;
+    S.jam.active = false;
     var found = -1;
     for (var k = 0; k < S.tracks.length; k++) {
       if (S.tracks[k].youtube && S.tracks[k].youtube.id === item.id) { found = k; break; }
@@ -1728,6 +1736,7 @@
   function playResult(item) {
     // Если трек уже есть в очереди — просто переключаемся на него,
     // чтобы история и кнопки «назад/вперёд» не заполнялись копиями.
+    S.jam.active = false;
     for (var i = 0; i < S.tracks.length; i++) {
       if (S.tracks[i].youtube && S.tracks[i].youtube.id === item.id) {
         selectTrack(i, true);
@@ -1757,8 +1766,382 @@
     setStatus('В очереди ' + S.tracks.length + ' треков');
   }
 
+  // --- Джем: рекомендации по истории --------------------------------------
+
+  function setJamStatus(text) {
+    if (els.jamStatus) els.jamStatus.textContent = text || '';
+  }
+
+  // Приводим рекомендацию (из Invidious или поиска) к общему виду.
+  function recItem(v, inst) {
+    var id = v && (v.videoId || v.id);
+    if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
+    var len = Number(v.lengthSeconds);
+    var views = Number(v.viewCount != null ? v.viewCount : v.views);
+    if (!views && v.viewCountText) {
+      var m = String(v.viewCountText).replace(/\s+/g, '').replace(',', '.').match(/^([\d.]+)([KMB]?)/i);
+      if (m) views = Math.round(Number(m[1]) * (({ K: 1e3, M: 1e6, B: 1e9 })[(m[2] || '').toUpperCase()] || 1));
+    }
+    return {
+      id: id,
+      title: v.title || '',
+      channel: v.author || v.channel || '',
+      durationSec: len > 0 && len < 86400 ? len : 0,
+      views: views || 0,
+      thumbnail: 'https://i.ytimg.com/vi/' + id + '/mqdefault.jpg',
+      region: inst || ''
+    };
+  }
+
+  function cloudOrder() {
+    var order = [];
+    if (S.cloudSearchInst) order.push(S.cloudSearchInst);
+    cloudCandidates().forEach(function (inst) {
+      if (order.indexOf(inst) < 0) order.push(inst);
+    });
+    return order;
+  }
+
+  // Облако: блок «похожие видео» из Invidious (это рекомендации самого YouTube).
+  async function cloudRelated(id) {
+    function build(inst) {
+      return { url: inst + '/api/v1/videos/' + encodeURIComponent(id), inst: inst };
+    }
+    function accept(d) {
+      return d && !d.error && Array.isArray(d.recommendedVideos) && d.recommendedVideos.length > 0;
+    }
+    var res = await raceJson(cloudOrder().map(build), { timeout: 6500, hedge: 1400, accept: accept });
+    if (!res && !cloudExtras.length) {
+      await loadCloudExtras();
+      var more = cloudOrder().slice(1);
+      if (more.length) {
+        res = await raceJson(more.map(build), { timeout: 5000, hedge: 1200, accept: accept });
+      }
+    }
+    if (!res) return [];
+    return (res.data.recommendedVideos || []).map(function (v) { return recItem(v, res.inst); }).filter(Boolean);
+  }
+
+  // Локальный сервер: /api/related (регион + поиск по треку как запасной вариант).
+  async function localRelated(id) {
+    var r = await fetchTimeout('/api/related?id=' + encodeURIComponent(id), null, 12000);
+    var d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Ошибка рекомендаций');
+    return (d.items || []).map(function (v) { return recItem(v, v.region || ''); }).filter(Boolean);
+  }
+
+  async function fetchRelated(id) {
+    if (S.cloud) return await cloudRelated(id).catch(function () { return []; });
+    return await localRelated(id);
+  }
+
+  function jamSeeds() {
+    var seeds = [];
+    var seen = {};
+    for (var i = 0; i < S.history.length && seeds.length < 3; i++) {
+      var h = S.history[i];
+      if (!h || !h.id || seen[h.id]) continue;
+      seen[h.id] = 1;
+      seeds.push(h);
+    }
+    return seeds;
+  }
+
+  function artistOf(name) {
+    return String(name || '').replace(/\s*-\s*Topic\s*$/i, '').trim();
+  }
+
+  function artistTokens(name) {
+    return artistOf(name).toLowerCase().split(/[^0-9a-zа-яё]+/i).filter(function (w) { return w.length >= 3; });
+  }
+
+  // Насколько кандидат похож на исполнителя исходного трека.
+  function artistMatch(item, artist, tokens) {
+    if (!artist) return 0;
+    var ch = String(item.channel || '').toLowerCase();
+    if (ch === artist.toLowerCase()) return 3;
+    var hay = ch + ' ' + String(item.title || '').toLowerCase();
+    var hits = 0;
+    tokens.forEach(function (w) { if (hay.indexOf(w) >= 0) hits++; });
+    return hits;
+  }
+
+  async function searchItems(q, limit) {
+    if (!q) return [];
+    if (S.cloud) {
+      var cloud = await cloudSearch(q, limit);
+      return (cloud.items || []).map(function (x) { return recItem(x, x.region || ''); }).filter(Boolean);
+    }
+    var r = await fetchTimeout('/api/search?' + new URLSearchParams({ q: q, limit: String(limit) }).toString(), null, 12000);
+    var d = await r.json();
+    return (d.items || []).map(function (x) { return recItem(x, x.region || ''); }).filter(Boolean);
+  }
+
+  // Для одного трека: рекомендации YouTube, отфильтрованные по исполнителю,
+  // плюс поиск по этому же исполнителю (как «похожая музыка» в Яндекс/YouTube).
+  async function collectForSeed(seed) {
+    var res = await Promise.all([
+      fetchRelated(seed.id).catch(function () { return []; }),
+      searchItems(artistOf(seed.channel) || seed.title || '', 16).catch(function () { return []; })
+    ]);
+    var recs = res[0], searched = res[1];
+    var artist = artistOf(seed.channel);
+    var tokens = artistTokens(seed.channel);
+    var out = [], seen = {};
+    seen[seed.id] = 1;
+    recs.forEach(function (it) {
+      if (!it || !it.id || seen[it.id]) return;
+      if (artistMatch(it, artist, tokens) > 0) { seen[it.id] = 1; out.push(it); }
+    });
+    searched.forEach(function (it) {
+      if (!it || !it.id || seen[it.id]) return;
+      seen[it.id] = 1; out.push(it);
+    });
+    if (!out.length) {
+      // Совсем ничего не совпало — берём рекомендации YouTube как есть.
+      recs.forEach(function (it) {
+        if (it && it.id && !seen[it.id]) { seen[it.id] = 1; out.push(it); }
+      });
+    }
+    return out.slice(0, 22);
+  }
+
+  async function buildJam() {
+    if (S.jam.loading) return;
+    var seeds = jamSeeds();
+    S.jam.seeds = seeds;
+    S.jam.builtFor = seeds.length ? seeds[0].id : '';
+    if (!seeds.length) {
+      S.jam.items = [];
+      S.jam.failed = false;
+      setJamStatus('');
+      renderJam();
+      return;
+    }
+    S.jam.loading = true;
+    setJamStatus('Подбираю треки по истории…');
+    renderJam();
+    var hist = {};
+    S.history.forEach(function (h) { hist[h.id] = 1; });
+    try {
+      await detectBackend();
+      if (els.searchEngine && !els.searchEngine.textContent) els.searchEngine.textContent = S.cloud ? 'облако · Invidious' : 'ytdl-core';
+      if (S.cloud) loadCloudExtras();
+      var per = await Promise.all(seeds.map(function (s) { return collectForSeed(s); }));
+      var used = {};
+      var groups = per.map(function (items, si) {
+        return items.filter(function (it) {
+          if (!it || !it.id || hist[it.id] || used[it.id]) return false;
+          used[it.id] = 1;
+          it.from = si;
+          return true;
+        });
+      });
+      var merged = groups[0].slice(0, 16);
+      // Остальные подборки перемешиваем между собой, чтобы выдача была разнообразнее.
+      var rest = [];
+      var maxLen = 0;
+      groups.slice(1).forEach(function (g) { if (g.length > maxLen) maxLen = g.length; });
+      for (var i = 0; i < maxLen; i++) {
+        for (var g = 1; g < groups.length; g++) {
+          if (groups[g][i]) rest.push(groups[g][i]);
+        }
+      }
+      S.jam.items = merged.concat(rest.slice(0, 24));
+      S.jam.failed = !S.jam.items.length;
+      setJamStatus(S.jam.items.length
+        ? 'Найдено ' + S.jam.items.length + ' рекомендаций' + (S.jam.active ? ' · джем играет' : '')
+        : 'Пока не удалось подобрать похожие треки. Нажмите «Обновить».');
+    } catch (e) {
+      S.jam.items = [];
+      S.jam.failed = true;
+      setJamStatus('Не удалось подобрать рекомендации: ' + String((e && e.message) || e));
+    }
+    S.jam.loading = false;
+    renderJam();
+  }
+
+  function updateJamButtons() {
+    if (els.jamPlayAll) els.jamPlayAll.disabled = S.jam.loading || !S.jam.items.length;
+    if (els.jamRefresh) els.jamRefresh.disabled = S.jam.loading || !S.history.length;
+  }
+
+  function markJamActive() {
+    if (!els.jamItems) return;
+    var cur = currentTrack();
+    var id = cur && cur.youtube ? cur.youtube.id : '';
+    Array.prototype.forEach.call(els.jamItems.querySelectorAll('.result-row'), function (r) {
+      r.classList.toggle('active', !!id && r.getAttribute('data-id') === id);
+    });
+  }
+
+  function jamRow(item) {
+    var row = document.createElement('div');
+    row.className = 'result-row';
+    row.setAttribute('data-id', item.id);
+    var img = document.createElement('img');
+    img.className = 'result-thumb';
+    img.alt = '';
+    img.loading = 'lazy';
+    img.src = item.thumbnail || 'https://i.ytimg.com/vi/' + item.id + '/mqdefault.jpg';
+    img.onerror = function () { img.style.visibility = 'hidden'; };
+    row.appendChild(img);
+
+    var body = document.createElement('div');
+    body.className = 'result-body';
+    var title = document.createElement('div');
+    title.className = 'result-title';
+    title.textContent = item.title || 'Без названия';
+    title.title = item.title || '';
+    var meta = document.createElement('div');
+    meta.className = 'result-meta';
+    meta.textContent = [
+      item.channel || '',
+      item.durationSec ? fmtTime(item.durationSec) : '',
+      item.views ? fmtViews(item.views) : ''
+    ].filter(Boolean).join(' · ');
+    body.appendChild(title);
+    body.appendChild(meta);
+    row.appendChild(body);
+
+    var actions = document.createElement('div');
+    actions.className = 'result-actions';
+    var play = document.createElement('button');
+    play.type = 'button';
+    play.textContent = '▶';
+    play.title = 'Слушать';
+    play.setAttribute('aria-label', 'Слушать');
+    play.addEventListener('click', function () { playJamItem(item); });
+    actions.appendChild(play);
+    row.appendChild(actions);
+    return row;
+  }
+
+  function renderJam() {
+    if (!els.jamItems) return;
+    var keepScroll = els.jamItems.scrollTop;
+    els.jamItems.innerHTML = '';
+    updateJamButtons();
+    var seeds = S.jam.seeds;
+    if (els.jamSeed) {
+      els.jamSeed.textContent = seeds.length
+        ? 'На основе: ' + seeds.map(function (s) { return s.title || 'трек'; }).join(' · ')
+        : 'Рекомендации по трекам из истории';
+    }
+    if (S.jam.loading) {
+      var loading = document.createElement('div');
+      loading.className = 'jam-empty';
+      loading.textContent = 'Подбираю треки по вашей истории…';
+      els.jamItems.appendChild(loading);
+      return;
+    }
+    if (!seeds.length) {
+      var empty = document.createElement('div');
+      empty.className = 'jam-empty';
+      empty.textContent = 'Джем подбирает музыку по тому, что вы уже слушали. Включите пару треков — и рекомендации появятся здесь.';
+      var go = document.createElement('button');
+      go.type = 'button';
+      go.className = 'mini-btn accent';
+      go.textContent = 'Перейти к поиску';
+      go.addEventListener('click', function () {
+        showView('searchCard');
+        if (els.searchInput) els.searchInput.focus();
+      });
+      empty.appendChild(document.createElement('br'));
+      empty.appendChild(go);
+      els.jamItems.appendChild(empty);
+      return;
+    }
+    if (!S.jam.items.length) {
+      var none = document.createElement('div');
+      none.className = 'jam-empty';
+      none.textContent = 'Похожих треков пока не нашлось. Нажмите «Обновить» или послушайте ещё пару треков.';
+      els.jamItems.appendChild(none);
+      return;
+    }
+    var curSection = '';
+    S.jam.items.forEach(function (item) {
+      var sec = item.from === 0 && seeds[0] ? ('Похожие на «' + (seeds[0].title || 'трек') + '»') : 'Для вас';
+      if (sec !== curSection) {
+        curSection = sec;
+        var h = document.createElement('div');
+        h.className = 'jam-section';
+        h.textContent = sec;
+        els.jamItems.appendChild(h);
+      }
+      els.jamItems.appendChild(jamRow(item));
+    });
+    markJamActive();
+    els.jamItems.scrollTop = keepScroll;
+  }
+
+  function playJamItem(item) {
+    S.jam.active = true;
+    var found = -1;
+    for (var i = 0; i < S.tracks.length; i++) {
+      if (S.tracks[i].youtube && S.tracks[i].youtube.id === item.id) { found = i; break; }
+    }
+    if (found < 0) { S.tracks.push(makeTrack(item)); found = S.tracks.length - 1; }
+    selectTrack(found, true);
+  }
+
+  async function startJam() {
+    if (S.jam.loading) return;
+    if (!S.jam.items.length) await buildJam();
+    if (!S.jam.items.length) return;
+    S.jam.active = true;
+    S.tracks = S.jam.items.map(makeTrack);
+    S.index = -1;
+    selectTrack(0, true);
+  }
+
+  // Когда джем доиграл очередь, берём рекомендации к последнему треку и продолжаем.
+  async function jamContinue() {
+    if (S.jam.refilling) return;
+    S.jam.refilling = true;
+    var last = currentTrack();
+    var seedId = last && last.youtube ? last.youtube.id : (S.jam.seeds[0] && S.jam.seeds[0].id);
+    S.streamState = 'loading';
+    S.loadNote = 'подбираю продолжение джема…';
+    applyTrackMeta();
+    updateUI();
+    var items = [];
+    try {
+      if (seedId) {
+        items = await collectForSeed({
+          id: seedId,
+          channel: (last && last.youtube && last.youtube.channel) || '',
+          title: (last && last.youtube && last.youtube.title) || ''
+        });
+      }
+    } catch (e) {}
+    S.jam.refilling = false;
+    var have = {};
+    S.tracks.forEach(function (t) { if (t.youtube) have[t.youtube.id] = 1; });
+    var fresh = items.filter(function (it) { return it && it.id && !have[it.id]; }).slice(0, 12);
+    if (!fresh.length) {
+      S.jam.active = false;
+      S.streamState = 'idle';
+      S.loadNote = '';
+      applyTrackMeta();
+      updateUI();
+      updateMediaSession();
+      setJamStatus('Джем завершён. Нажмите «Обновить», чтобы подобрать новые треки.');
+      return;
+    }
+    var startIndex = S.tracks.length;
+    fresh.forEach(function (it) {
+      it.from = 1;
+      S.tracks.push(makeTrack(it));
+      S.jam.items.push(it);
+    });
+    setJamStatus('Джем продолжает · треков в очереди: ' + S.tracks.length);
+    renderJam();
+    selectTrack(startIndex, true);
+  }
+
   function showView(id) {
-    ['searchCard', 'historyCard'].forEach(function (pid) {
+    ['searchCard', 'jamCard', 'historyCard'].forEach(function (pid) {
       var el = document.getElementById(pid);
       if (el) el.classList.toggle('hidden', pid !== id);
     });
@@ -1766,6 +2149,14 @@
       btn.classList.toggle('active', btn.getAttribute('data-view') === id);
     });
     if (id === 'historyCard') renderHistory();
+    if (id === 'jamCard') {
+      renderJam();
+      var seeds = jamSeeds();
+      S.jam.seeds = seeds;
+      // Рекомендации пересобираем, если появился новый прослушанный трек.
+      if (!S.jam.loading && seeds.length && S.jam.builtFor !== seeds[0].id) buildJam();
+      else if (!S.jam.loading && !seeds.length) renderJam();
+    }
   }
 
   async function runSearch(query) {
@@ -2306,6 +2697,8 @@
   });
   if (els.queueAllBtn) els.queueAllBtn.addEventListener('click', queueAllResults);
   if (els.clearHistoryBtn) els.clearHistoryBtn.addEventListener('click', clearHistory);
+  if (els.jamRefresh) els.jamRefresh.addEventListener('click', function () { buildJam(); });
+  if (els.jamPlayAll) els.jamPlayAll.addEventListener('click', function () { startJam(); });
   els.playBtn.addEventListener('click', togglePlay);
   els.prevBtn.addEventListener('click', function () { stepTrack(-1); });
   els.nextBtn.addEventListener('click', function () { stepTrack(1); });
@@ -2470,6 +2863,7 @@
   buildBands();
   syncControls();
   renderHistory();
+  renderJam();
   renderTrackInfo();
   renderQueue();
   updateUI();

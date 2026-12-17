@@ -106,10 +106,11 @@ button { cursor: pointer; touch-action: manipulation; }
   flex: 1 1 auto; min-height: 0; list-style: none; margin: 8px 0 0; padding: 0;
   overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
 }
-.results li {
+.results li, .result-row {
   display: flex; gap: 10px; align-items: center; padding: 8px 0;
   border-top: 1px solid #23262e;
 }
+.result-row.active .result-title { color: var(--accent-2); }
 .result-thumb {
   flex: 0 0 70px; width: 70px; height: 42px; border-radius: 8px; object-fit: cover;
   background: #242833;
@@ -136,6 +137,29 @@ button { cursor: pointer; touch-action: manipulation; }
   border: 1px solid var(--line); background: var(--card-2); color: var(--text); font-size: 12px;
 }
 .mini-btn.danger { color: var(--danger); }
+.mini-btn:disabled { opacity: .5; }
+.mini-btn.accent {
+  background: linear-gradient(145deg, var(--accent-2), var(--accent));
+  border-color: transparent; color: #201400; font-weight: 700;
+}
+
+/* --- Джем --------------------------------------------------------------- */
+
+.jam-head-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+.jam-seed {
+  flex: 0 0 auto; margin-top: 8px; color: var(--muted); font-size: 11px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.jam-items { margin-top: 4px; }
+.jam-section {
+  margin: 12px 0 2px; padding-top: 8px; font-size: 12px; font-weight: 700;
+  color: var(--accent-2); letter-spacing: .2px;
+}
+.jam-section:first-child { margin-top: 4px; padding-top: 0; }
+.jam-empty {
+  color: var(--muted); font-size: 12px; padding: 16px 0; line-height: 1.5;
+}
+.jam-empty .mini-btn { margin-top: 10px; }
 
 .history-items {
   flex: 1 1 auto; min-height: 0; margin-top: 8px;
