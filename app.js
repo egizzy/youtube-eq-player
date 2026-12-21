@@ -51,7 +51,8 @@
     installBanner: $('installBanner'), installBtn: $('installBtn'), closeBanner: $('closeBanner'),
     playerCard: $('playerCard'), miniPlayer: $('miniPlayer'), miniOpen: $('miniOpen'),
     miniCover: $('miniCover'), miniTitle: $('miniTitle'), miniMeta: $('miniMeta'),
-    miniPlay: $('miniPlay'), miniNext: $('miniNext'), miniBar: $('miniBar')
+    miniPlay: $('miniPlay'), miniNext: $('miniNext'), miniBar: $('miniBar'),
+    downloadBtn: $('downloadBtn'), toast: $('toast')
   };
 
   var S = {
@@ -72,7 +73,10 @@
     // idle | loading | buffering | playing | paused | error
     streamState: 'idle', loadNote: '',
     bgMode: IS_IOS, lastPosState: 0,
-    cloud: false, cloudInst: '', cloudSearchInst: ''
+    cloud: false, cloudInst: '', cloudSearchInst: '',
+    // Скачанные в этой сессии треки и текущая загрузка в файл.
+    saved: {},
+    dl: { seq: 0, id: '', title: '', name: '', loaded: 0, total: 0, ctrl: null, lastPaint: 0, lastPct: -2 }
   };
 
   function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
@@ -1542,6 +1546,276 @@
     selectTrack(S.index + dir, wasPlaying);
   }
 
+  // --- Скачивание трека в файл (m4a) ---------------------------------------
+  // Поток YouTube отдаётся зеркалами с CORS, поэтому сначала скачиваем его
+  // в память (с прогрессом), а затем отдаём браузеру как файл с нормальным
+  // именем «Исполнитель - Название.m4a». На iPhone файл попадает в «Файлы»
+  // → «Загрузки», на компьютере — в «Загрузки».
+
+  var DL_MAX_BYTES = 300 * 1024 * 1024;
+  var toastTimer = null;
+
+  function toast(text, opts) {
+    opts = opts || {};
+    if (!els.toast) return;
+    clearTimeout(toastTimer);
+    toastTimer = null;
+    els.toast.textContent = text || '';
+    els.toast.classList.toggle('error', !!opts.error);
+    els.toast.classList.toggle('show', !!text);
+    if (text && !opts.persist) {
+      toastTimer = setTimeout(function () {
+        els.toast.classList.remove('show');
+      }, opts.ms || 3500);
+    }
+  }
+
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n >= 1048576) return (n / 1048576).toFixed(1).replace('.', ',') + ' МБ';
+    return Math.max(1, Math.round(n / 1024)) + ' КБ';
+  }
+
+  function sanitizeFileName(s) {
+    return String(s || '')
+      .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .replace(/^[\s.]+|[\s.]+$/g, '')
+      .slice(0, 110)
+      .trim();
+  }
+
+  function downloadBaseName(item) {
+    var title = String(item.title || 'track').replace(/\s+/g, ' ').trim() || 'track';
+    var artist = '';
+    try { artist = seedArtist(item) || ''; } catch (e) {}
+    var name = title;
+    if (artist && title.toLowerCase().indexOf(artist.toLowerCase()) !== 0) {
+      name = artist + ' - ' + title;
+    }
+    return sanitizeFileName(name) || ('track-' + (item.id || 'audio'));
+  }
+
+  function extForType(type) {
+    type = String(type || '').toLowerCase();
+    if (type.indexOf('webm') >= 0) return '.webm';
+    if (type.indexOf('mpeg') >= 0 || type.indexOf('mp3') >= 0) return '.mp3';
+    if (type.indexOf('ogg') >= 0 || type.indexOf('opus') >= 0) return '.ogg';
+    if (type.indexOf('wav') >= 0) return '.wav';
+    if (type.indexOf('flac') >= 0) return '.flac';
+    return '.m4a';
+  }
+
+  function triggerBlobDownload(blob, fileName, type) {
+    var out = blob;
+    if (type && blob.type !== type) out = new Blob([blob], { type: type });
+    var url = URL.createObjectURL(out);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    try { a.click(); } catch (e) {}
+    setTimeout(function () {
+      try { if (a.parentNode) a.parentNode.removeChild(a); } catch (e) {}
+    }, 1500);
+    // Ссылку освобождаем с запасом: Safari на iOS начинает загрузку не сразу.
+    setTimeout(function () {
+      try { URL.revokeObjectURL(url); } catch (e) {}
+    }, 180000);
+  }
+
+  function updateDownloadUI() {
+    var d = S.dl || {};
+    Array.prototype.forEach.call(document.querySelectorAll('[data-dl]'), function (btn) {
+      var id = btn.getAttribute('data-dl');
+      var active = !!d.id && d.id === id;
+      var saved = !!S.saved[id];
+      btn.disabled = active;
+      btn.classList.toggle('downloading', active);
+      btn.classList.toggle('saved', saved && !active);
+      var label = active ? '…' : (saved ? '✓' : '↓');
+      if (btn.textContent !== label) btn.textContent = label;
+      var tip = active ? 'Скачивание…' : (saved ? 'Скачать ещё раз' : 'Скачать трек в файл');
+      if (btn.title !== tip) { btn.title = tip; btn.setAttribute('aria-label', tip); }
+    });
+    if (els.downloadBtn) {
+      var t = currentTrack();
+      var yt = t && t.source === 'youtube' && t.youtube && t.youtube.id;
+      var activeNow = !!(yt && d.id === yt);
+      var savedNow = !!(yt && S.saved[yt]);
+      els.downloadBtn.classList.toggle('hidden', !yt);
+      els.downloadBtn.disabled = !yt || activeNow;
+      els.downloadBtn.classList.toggle('downloading', activeNow);
+      els.downloadBtn.classList.toggle('saved', savedNow && !activeNow);
+      var l2 = activeNow ? '…' : (savedNow ? '✓' : '↓');
+      if (els.downloadBtn.textContent !== l2) els.downloadBtn.textContent = l2;
+      var tip2 = activeNow ? 'Скачивание…' : (savedNow ? 'Скачать ещё раз' : 'Скачать трек в файл');
+      if (els.downloadBtn.title !== tip2) {
+        els.downloadBtn.title = tip2;
+        els.downloadBtn.setAttribute('aria-label', tip2);
+      }
+    }
+  }
+
+  function dlButton(item, cls) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = cls || 'dl';
+    b.setAttribute('data-dl', item.id || '');
+    b.textContent = S.saved[item.id] ? '✓' : '↓';
+    b.title = S.saved[item.id] ? 'Скачать ещё раз' : 'Скачать трек в файл';
+    b.setAttribute('aria-label', b.title);
+    b.addEventListener('click', function (e) {
+      e.stopPropagation();
+      downloadTrack(item);
+    });
+    return b;
+  }
+
+  function paintDownloadProgress(force) {
+    var d = S.dl;
+    var now = Date.now();
+    var pct = d.total > 0 ? Math.min(100, Math.floor(d.loaded / d.total * 100)) : -1;
+    if (!force) {
+      if (now - d.lastPaint < 160) return;
+      if (pct >= 0 && pct === d.lastPct && now - d.lastPaint < 700) return;
+    }
+    d.lastPaint = now;
+    d.lastPct = pct;
+    var amount = pct >= 0
+      ? pct + '% · ' + fmtBytes(d.loaded) + (d.total ? ' из ' + fmtBytes(d.total) : '')
+      : fmtBytes(d.loaded);
+    toast('Скачивание: ' + amount + ' · «' + d.title + '»', { persist: true });
+  }
+
+  async function fetchAudioBlob(url, seq) {
+    var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = null;
+    var d = S.dl;
+    function arm(ms) {
+      if (!ctrl) return;
+      clearTimeout(timer);
+      timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, ms);
+    }
+    d.ctrl = ctrl;
+    arm(45000);
+    try {
+      var res = await fetch(url, { signal: ctrl ? ctrl.signal : undefined, credentials: 'omit' });
+      if (!res.ok) {
+        var msg = '';
+        try { msg = (await res.text()).slice(0, 100); } catch (e2) {}
+        throw new Error('HTTP ' + res.status + (msg ? ' · ' + msg : ''));
+      }
+      var ctype = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (/^(text\/|application\/json)/.test(ctype)) throw new Error('источник вернул не аудио');
+      if (!ctype || ctype === 'application/octet-stream' || ctype === 'binary/octet-stream') {
+        ctype = 'audio/mp4';
+      }
+      var total = Number(res.headers.get('content-length')) || 0;
+      if (!total) {
+        var cr = String(res.headers.get('content-range') || '').match(/\/(\d+)\s*$/);
+        if (cr) total = Number(cr[1]) || 0;
+      }
+      if (total > DL_MAX_BYTES) throw new Error('файл больше 300 МБ');
+      d.total = total;
+      var blob;
+      if (res.body && res.body.getReader) {
+        var reader = res.body.getReader();
+        var chunks = [], loaded = 0;
+        arm(30000);
+        while (true) {
+          var step = await reader.read();
+          if (step.done) break;
+          if (seq !== S.dl.seq) {
+            try { reader.cancel(); } catch (e3) {}
+            throw new Error('отменено');
+          }
+          arm(30000);
+          chunks.push(step.value);
+          loaded += step.value.byteLength;
+          d.loaded = loaded;
+          paintDownloadProgress();
+        }
+        blob = new Blob(chunks, { type: ctype });
+      } else {
+        blob = await res.blob();
+        d.loaded = blob.size;
+      }
+      if (!blob.size) throw new Error('пустой файл');
+      return { blob: blob, type: ctype };
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw new Error('источник не отвечает');
+      throw e;
+    } finally {
+      clearTimeout(timer);
+      if (S.dl === d) d.ctrl = null;
+    }
+  }
+
+  async function downloadAudioFile(item, seq) {
+    await detectBackend();
+    if (seq !== S.dl.seq) throw new Error('отменено');
+    var id = item.id;
+    var urls = S.cloud
+      ? orderCloudUrls(cloudStreamCandidates(id, item.region || ''))
+      : ['/api/stream?id=' + encodeURIComponent(id)];
+    var lastErr = null;
+    for (var i = 0; i < urls.length; i++) {
+      if (seq !== S.dl.seq) throw new Error('отменено');
+      try {
+        return await fetchAudioBlob(urls[i], seq);
+      } catch (e) {
+        if (seq !== S.dl.seq) throw e;
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error('нет доступных источников');
+  }
+
+  function dlErrorText(e) {
+    var m = String((e && e.message) || e || '');
+    if (/Failed to fetch|NetworkError|Load failed/i.test(m)) return 'нет связи с зеркалом';
+    return m.slice(0, 140) || 'неизвестная ошибка';
+  }
+
+  async function downloadTrack(item) {
+    if (!item || !item.id) return;
+    if (S.dl && S.dl.ctrl) {
+      try { S.dl.ctrl.abort(); } catch (e) {}
+    }
+    var seq = (S.dl.seq || 0) + 1;
+    S.dl = {
+      seq: seq, id: item.id, title: item.title || 'Без названия',
+      name: downloadBaseName(item), loaded: 0, total: 0,
+      ctrl: null, lastPaint: 0, lastPct: -2
+    };
+    updateDownloadUI();
+    toast('Скачивание: «' + S.dl.title + '»…', { persist: true });
+    try {
+      var res = await downloadAudioFile(item, seq);
+      if (seq !== S.dl.seq) return;
+      var fileName = S.dl.name + extForType(res.type);
+      triggerBlobDownload(res.blob, fileName, res.type);
+      S.saved[item.id] = true;
+      S.dl = {
+        seq: seq, id: '', title: '', name: '', loaded: 0, total: 0,
+        ctrl: null, lastPaint: 0, lastPct: -2
+      };
+      updateDownloadUI();
+      toast(IS_IOS
+        ? 'Сохранено в «Файлы» → «Загрузки»: ' + fileName
+        : 'Файл сохранён: ' + fileName, { ms: 5000 });
+    } catch (e) {
+      if (seq !== S.dl.seq) return;
+      S.dl.id = '';
+      S.dl.ctrl = null;
+      updateDownloadUI();
+      toast('Не удалось скачать: ' + dlErrorText(e), { error: true, ms: 5500 });
+    }
+  }
+
   // --- Поиск, очередь и история ------------------------------------------
 
   function makeTrack(item) {
@@ -1710,6 +1984,8 @@
       open.addEventListener('click', function () { playHistoryItem(h.id); });
       row.appendChild(open);
 
+      row.appendChild(dlButton(h, 'hist-dl'));
+
       var rm = document.createElement('button');
       rm.type = 'button';
       rm.className = 'hist-remove';
@@ -1720,6 +1996,7 @@
       row.appendChild(rm);
       els.historyItems.appendChild(row);
     });
+    updateDownloadUI();
   }
 
   function playHistoryItem(id) {
@@ -2194,6 +2471,7 @@
     play.setAttribute('aria-label', 'Слушать');
     play.addEventListener('click', function () { playJamItem(item); });
     actions.appendChild(play);
+    actions.appendChild(dlButton(item, 'dl'));
     row.appendChild(actions);
     return row;
   }
@@ -2252,6 +2530,7 @@
       }
       els.jamItems.appendChild(jamRow(item));
     });
+    updateDownloadUI();
     markJamActive();
     els.jamItems.scrollTop = keepScroll;
   }
@@ -2436,11 +2715,14 @@
       play.type = 'button';
       play.textContent = '▶';
       play.title = 'Слушать';
+      play.setAttribute('aria-label', 'Слушать');
       play.addEventListener('click', function () { playResult(item); });
       actions.appendChild(play);
+      actions.appendChild(dlButton(item, 'dl'));
       li.appendChild(actions);
       els.results.appendChild(li);
     });
+    updateDownloadUI();
     if (S.results.length && els.queueAllBtn) els.queueAllBtn.classList.remove('hidden');
   }
 
@@ -2624,6 +2906,7 @@
       if (els.sourceBadge) els.sourceBadge.textContent = '';
       els.cover.textContent = '♪';
       document.title = 'Музыка — поиск, джем и история';
+      updateDownloadUI();
       renderMini();
       return;
     }
@@ -2649,6 +2932,7 @@
       els.cover.textContent = '♪';
     }
     document.title = t.name + ' — Музыка';
+    updateDownloadUI();
     renderMini();
   }
 
@@ -2920,6 +3204,19 @@
   els.prevBtn.addEventListener('click', function () { stepTrack(-1); });
   els.nextBtn.addEventListener('click', function () { stepTrack(1); });
   els.stopBtn.addEventListener('click', stop);
+  if (els.downloadBtn) {
+    els.downloadBtn.addEventListener('click', function () {
+      var t = currentTrack();
+      if (!t || t.source !== 'youtube' || !t.youtube) return;
+      downloadTrack({
+        id: t.youtube.id,
+        title: t.youtube.title || t.name,
+        channel: t.youtube.channel || '',
+        artist: t.youtube.artist || '',
+        region: t.youtube.region || ''
+      });
+    });
+  }
 
   if (els.bgMode) {
     els.bgMode.addEventListener('change', function () { setBgMode(els.bgMode.checked); });
