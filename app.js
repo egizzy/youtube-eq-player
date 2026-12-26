@@ -1549,7 +1549,8 @@
   // --- Скачивание трека в файл (MP3) ---------------------------------------
   // Поток YouTube (m4a/AAC) отдаётся зеркалами с CORS, поэтому сначала
   // скачиваем его в память (с прогрессом), затем декодируем через Web Audio
-  // и кодируем в MP3 (lamejs) прямо в браузере — и в облачном режиме тоже.
+  // и кодируем в MP3 (Shine WASM в Worker) прямо в браузере — и в облачном
+  // режиме тоже. Скачивается только выбранный трек, плеер не переключается.
   // Файл получает имя «Исполнитель - Название.mp3». На iPhone он попадает
   // в «Файлы» → «Загрузки», на компьютере — в «Загрузки».
 
@@ -1599,6 +1600,10 @@
 
   var MP3_BITRATE = 192;
   var MP3_MAX_SEC = 15 * 60;
+  // Shine: quality 0 — самый быстрый режим (без психоакустики), ~50× реального
+  // времени на слабом ПК; для 3–4-минутного трека это считанные секунды.
+  var MP3_QUALITY = 0;
+  var MP3_CHUNK_SEC = 4;
 
   function paintEncodeProgress(pct, force) {
     var d = S.dl;
@@ -1617,10 +1622,146 @@
     return new Promise(function (resolve) { setTimeout(resolve, 0); });
   }
 
-  // Декодируем m4a через Web Audio в PCM и кодируем в MP3 (lamejs) прямо
-  // в браузере: так MP3 получается и в облачном режиме, без сервера.
+  // Кодируем PCM в MP3 в фоновом Worker (Shine WASM): страница не подвисает,
+  // прогресс обновляется по мере готовности кадров.
+  function encodePcmWorker(buf, seq) {
+    return new Promise(function (resolve, reject) {
+      var worker;
+      try {
+        worker = new Worker('mp3-worker.js', { type: 'module' });
+      } catch (e) {
+        var we = new Error('worker недоступен');
+        we.code = 'worker-unavailable';
+        reject(we);
+        return;
+      }
+      var channels = buf.numberOfChannels > 1 ? 2 : 1;
+      var sampleRate = buf.sampleRate || 44100;
+      var left = buf.getChannelData(0);
+      var right = channels === 2 ? buf.getChannelData(1) : null;
+      var total = buf.length;
+      var step = Math.max(1152, sampleRate * MP3_CHUNK_SEC);
+      var out = [];
+      var outBytes = 0;
+      var off = 0;
+      var started = false;
+      var over = false;
+
+      function done(err, blob) {
+        if (over) return;
+        over = true;
+        try { worker.terminate(); } catch (e) {}
+        if (err) reject(err); else resolve(blob);
+      }
+      function fail(msg, code) {
+        var err = new Error(msg || 'кодировщик MP3 недоступен');
+        if (code) err.code = code;
+        done(err);
+      }
+      worker.addEventListener('error', function (ev) {
+        if (ev && ev.preventDefault) ev.preventDefault();
+        fail((ev && ev.message) || 'кодировщик MP3 не загрузился',
+          started ? 'worker-error' : 'worker-load');
+      });
+      worker.addEventListener('message', function (ev) {
+        var m = ev.data || {};
+        if (over) return;
+        if (m.cmd === 'ready') {
+          started = true;
+          send();
+          return;
+        }
+        if (m.cmd === 'encoded') {
+          var u8 = new Uint8Array(m.data, 0, m.len || 0);
+          if (u8.length) { out.push(u8); outBytes += u8.length; }
+          off += m.sent || 0;
+          paintEncodeProgress(total ? off / total * 100 : 100, off >= total);
+          if (seq !== S.dl.seq) { done(new Error('отменено')); return; }
+          send();
+          return;
+        }
+        if (m.cmd === 'done') {
+          var tail = new Uint8Array(m.data, 0, m.len || 0);
+          if (tail.length) { out.push(tail); outBytes += tail.length; }
+          if (seq !== S.dl.seq) { done(new Error('отменено')); return; }
+          if (!outBytes) { done(new Error('не удалось закодировать MP3')); return; }
+          paintEncodeProgress(100, true);
+          done(null, new Blob(out, { type: 'audio/mpeg' }));
+          return;
+        }
+        if (m.cmd === 'error') fail(m.message || 'ошибка кодировщика', 'worker-error');
+      });
+      function send() {
+        if (over) return;
+        if (off >= total) {
+          worker.postMessage({ cmd: 'finish' });
+          return;
+        }
+        var n = Math.min(step, total - off);
+        var l = left.slice(off, off + n);
+        var r = right ? right.slice(off, off + n) : null;
+        var transfer = [l.buffer];
+        if (r) transfer.push(r.buffer);
+        worker.postMessage({
+          cmd: 'chunk', seq: seq, l: l.buffer, r: r ? r.buffer : null, samples: n
+        }, transfer);
+      }
+      worker.postMessage({
+        cmd: 'start', sampleRate: sampleRate, channels: channels,
+        bitrate: MP3_BITRATE, quality: MP3_QUALITY, total: total
+      });
+    });
+  }
+
+  // Запасной путь для старых браузеров без module Worker: тот же Shine,
+  // но в основном потоке, с уступанием очереди между чанками.
+  async function encodePcmMainThread(buf, seq) {
+    var mod = await import('./shine.js');
+    await mod.Shine.initialized;
+    var channels = buf.numberOfChannels > 1 ? 2 : 1;
+    var sampleRate = buf.sampleRate || 44100;
+    var left = buf.getChannelData(0);
+    var right = channels === 2 ? buf.getChannelData(1) : null;
+    var total = buf.length;
+    var step = Math.max(1152, sampleRate * MP3_CHUNK_SEC);
+    var enc = new mod.Shine({
+      samplerate: sampleRate, bitrate: MP3_BITRATE, channels: channels, quality: MP3_QUALITY
+    });
+    var out = [];
+    var outBytes = 0;
+    for (var off = 0; off < total; off += step) {
+      var n = Math.min(step, total - off);
+      var l = left.subarray(off, off + n);
+      var r = right ? right.subarray(off, off + n) : null;
+      var e = enc.encode(channels === 2 ? [l, r] : [l]);
+      if (e && e.length) { out.push(e); outBytes += e.length; }
+      paintEncodeProgress((off + n) / total * 100, off + n >= total);
+      await yieldToUi();
+      if (seq !== S.dl.seq) throw new Error('отменено');
+    }
+    var tail = enc.close();
+    if (tail && tail.length) { out.push(tail); outBytes += tail.length; }
+    if (!outBytes) throw new Error('не удалось закодировать MP3');
+    paintEncodeProgress(100, true);
+    return new Blob(out, { type: 'audio/mpeg' });
+  }
+
+  async function encodePcmToMp3(buf, seq) {
+    if (window.Worker) {
+      try {
+        return await encodePcmWorker(buf, seq);
+      } catch (e) {
+        if (seq !== S.dl.seq) throw e;
+        // Отмена — не повод запускать запасной путь.
+        if (e && !e.code) throw e;
+      }
+    }
+    return await encodePcmMainThread(buf, seq);
+  }
+
+  // Декодируем m4a через Web Audio в PCM и кодируем в MP3 (Shine WASM)
+  // прямо в браузере: так MP3 получается и в облачном режиме, без сервера.
   async function encodeMp3(blob, seq) {
-    if (!window.lamejs || !window.lamejs.Mp3Encoder) throw new Error('кодировщик MP3 не загрузился');
     var d = S.dl;
     d.stage = 'mp3';
     updateDownloadUI();
@@ -1644,56 +1785,14 @@
     } finally {
       try { if (ctx.close) ctx.close(); } catch (e3) {}
     }
+    arr = null;
     if (seq !== S.dl.seq) throw new Error('отменено');
     if (!buf || !buf.length || !buf.numberOfChannels) throw new Error('пустое аудио');
     if (buf.duration > MP3_MAX_SEC) {
       throw new Error('трек длиннее 15 минут — для MP3 не хватит памяти');
     }
-    var channels = buf.numberOfChannels > 1 ? 2 : 1;
-    var sampleRate = buf.sampleRate || 44100;
-    var left = buf.getChannelData(0);
-    var right = channels === 2 ? buf.getChannelData(1) : null;
-    var total = buf.length;
-    var enc = new window.lamejs.Mp3Encoder(channels, sampleRate, MP3_BITRATE);
-    var out = [];
-    var outBytes = 0;
-    // Кодируем блоками по ~0.4 c и периодически отдаём поток UI, чтобы
-    // прогресс обновлялся и страница не подвисала.
-    var block = 1152 * 16;
-    var l16 = new Int16Array(block);
-    var r16 = channels === 2 ? new Int16Array(block) : null;
-    var blocksPerYield = 2;
-    var count = 0;
-    d.lastPct = -2;
-    d.lastPaint = 0;
-    for (var i = 0; i < total; i += block) {
-      var n = Math.min(block, total - i);
-      for (var j = 0; j < n; j++) {
-        var s = left[i + j];
-        s = s < -1 ? -1 : (s > 1 ? 1 : s);
-        l16[j] = s < 0 ? s * 32768 : s * 32767;
-        if (r16) {
-          var s2 = right[i + j];
-          s2 = s2 < -1 ? -1 : (s2 > 1 ? 1 : s2);
-          r16[j] = s2 < 0 ? s2 * 32768 : s2 * 32767;
-        }
-      }
-      var lPart = n === block ? l16 : l16.subarray(0, n);
-      var rPart = n === block ? r16 : r16.subarray(0, n);
-      var chunk = channels === 2 ? enc.encodeBuffer(lPart, rPart) : enc.encodeBuffer(lPart);
-      if (chunk && chunk.length) { out.push(chunk); outBytes += chunk.length; }
-      count++;
-      if (count % blocksPerYield === 0 || i + block >= total) {
-        paintEncodeProgress(Math.min(100, (i + n) / total * 100));
-        await yieldToUi();
-        if (seq !== S.dl.seq) throw new Error('отменено');
-      }
-    }
-    var tail = enc.flush();
-    if (tail && tail.length) { out.push(tail); outBytes += tail.length; }
-    if (!outBytes) throw new Error('не удалось закодировать MP3');
-    paintEncodeProgress(100, true);
-    return new Blob(out, { type: 'audio/mpeg' });
+    paintEncodeProgress(0, true);
+    return await encodePcmToMp3(buf, seq);
   }
 
   function triggerBlobDownload(blob, fileName, type) {
@@ -1762,8 +1861,18 @@
     b.title = S.saved[item.id] ? 'Скачать ещё раз' : 'Скачать трек в файл (MP3)';
     b.setAttribute('aria-label', b.title);
     b.addEventListener('click', function (e) {
+      e.preventDefault();
       e.stopPropagation();
-      downloadTrack(item);
+      // Скачиваем именно этот трек: снимок полей строки, а не «текущий трек»
+      // плеера. Клик по «↓» не запускает и не переключает воспроизведение.
+      downloadTrack({
+        id: item.id,
+        title: item.title || '',
+        channel: item.channel || '',
+        artist: item.artist || '',
+        durationSec: item.durationSec || 0,
+        region: item.region || ''
+      });
     });
     return b;
   }
@@ -1852,6 +1961,8 @@
     await detectBackend();
     if (seq !== S.dl.seq) throw new Error('отменено');
     var id = item.id;
+    // Резервные адреса — это только зеркала того же самого ролика (тот же id).
+    // Другой трек или «похожая» загрузка никогда не подставляются.
     var urls = S.cloud
       ? orderCloudUrls(cloudStreamCandidates(id, item.region || ''))
       : ['/api/stream?id=' + encodeURIComponent(id)];
@@ -1874,27 +1985,38 @@
     return m.slice(0, 140) || 'неизвестная ошибка';
   }
 
+  // Скачивание никак не трогает плеер, очередь, историю и текущий трек:
+  // только загрузка, декодирование и кодирование выбранного пользователем
+  // ролика. Если в этот момент уже шла другая загрузка — она отменяется,
+  // потому что пользователь выбрал новый трек.
   async function downloadTrack(item) {
     if (!item || !item.id) return;
+    var target = {
+      id: String(item.id),
+      title: item.title || 'Без названия',
+      channel: item.channel || '',
+      artist: item.artist || '',
+      region: item.region || ''
+    };
     if (S.dl && S.dl.ctrl) {
       try { S.dl.ctrl.abort(); } catch (e) {}
     }
     var seq = (S.dl.seq || 0) + 1;
     S.dl = {
-      seq: seq, id: item.id, title: item.title || 'Без названия',
-      name: downloadBaseName(item), loaded: 0, total: 0,
+      seq: seq, id: target.id, title: target.title,
+      name: downloadBaseName(target), loaded: 0, total: 0,
       ctrl: null, stage: 'fetch', lastPaint: 0, lastPct: -2
     };
     updateDownloadUI();
     toast('Скачивание: «' + S.dl.title + '»…', { persist: true });
     try {
-      var res = await downloadAudioFile(item, seq);
+      var res = await downloadAudioFile(target, seq);
       if (seq !== S.dl.seq) return;
       var mp3 = await encodeMp3(res.blob, seq);
       if (seq !== S.dl.seq) return;
       var fileName = S.dl.name + '.mp3';
       triggerBlobDownload(mp3, fileName, 'audio/mpeg');
-      S.saved[item.id] = true;
+      S.saved[target.id] = true;
       S.dl = {
         seq: seq, id: '', title: '', name: '', loaded: 0, total: 0,
         ctrl: null, stage: '', lastPaint: 0, lastPct: -2
