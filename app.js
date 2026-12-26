@@ -60,6 +60,7 @@
     source: null,
     tracks: [], index: -1,
     playing: false, starting: false, offset: 0, anchor: 0, loadSeq: 0,
+    manualPause: false, endKey: '',
     speed: 1, volume: 1, preset: 'flat',
     bandCount: 10, bandFreqs: FREQ_SETS[10].slice(),
     eq: FREQ_SETS[10].map(function () { return 0; }),
@@ -442,7 +443,7 @@
       S.playing = false; S.streamState = 'paused'; applyTrackMeta();
       clearInterval(S.ytPoll); updateUI(); updateMediaSession();
     } else if (e.data === YT.PlayerState.ENDED) {
-      S.playing = false; clearInterval(S.ytPoll); finishTrack();
+      finishYouTubeEnd();
     }
   }
 
@@ -737,6 +738,7 @@
 
     a.addEventListener('playing', function () {
       if (S.audio !== a || !S.streamMode) return;
+      S.manualPause = false;
       S.playing = true;
       S.streamState = 'playing';
       S.loadNote = '';
@@ -753,6 +755,10 @@
     });
     a.addEventListener('pause', function () {
       if (S.audio !== a || !S.streamMode) return;
+      // В конце трека браузеры (в т.ч. Safari на iPhone) присылают pause
+      // раньше ended или вместо него. Не показываем «паузу»: завершение
+      // обработает finishStreamEnd (ended / сторож конца / переключение).
+      if (!S.manualPause && (a.ended || streamAtEnd(a))) return;
       if (S.streamState === 'playing' || S.streamState === 'buffering') {
         S.playing = false;
         S.streamState = 'paused';
@@ -762,10 +768,15 @@
     });
     a.addEventListener('ended', function () {
       if (S.audio !== a || !S.streamMode) return;
-      finishTrack();
+      // Старое ended от предыдущего трека не должно завершить новый поток.
+      if (!a.ended && !streamAtEnd(a)) return;
+      finishStreamEnd(a);
     });
     a.addEventListener('timeupdate', function () {
-      if (S.audio === a && S.streamMode && !scrubbing) updateUI();
+      if (S.audio === a && S.streamMode) {
+        checkStreamEnd();
+        if (S.audio === a && S.streamMode && !scrubbing) updateUI();
+      }
     });
     a.addEventListener('loadedmetadata', function () {
       if (S.audio !== a || !S.streamMode) return;
@@ -793,6 +804,7 @@
 
   function stopStream() {
     S.streamMode = false;
+    S.manualPause = false;
     if (S.audio) {
       try { S.audio.pause(); } catch (e) {}
       // Не вызываем load() с пустым src: часть браузеров (в т.ч. Safari)
@@ -811,6 +823,74 @@
     try { S.audio.mozPreservesPitch = false; } catch (e) {}
     try { S.audio.webkitPreservesPitch = false; } catch (e) {}
     try { S.audio.playbackRate = rate; } catch (e) {}
+  }
+
+  function streamDuration(a) {
+    if (a && isFinite(a.duration) && a.duration > 0) return a.duration;
+    try {
+      if (a && a.seekable && a.seekable.length) {
+        var end = a.seekable.end(a.seekable.length - 1);
+        if (isFinite(end) && end > 0) return end;
+      }
+    } catch (e) {}
+    var t = currentTrack();
+    return (t && t.youtube && Number(t.youtube.durationSec)) || 0;
+  }
+
+  function streamAtEnd(a) {
+    if (!a) return false;
+    if (a.ended) return true;
+    var d = streamDuration(a);
+    return d > 0 && a.currentTime >= d - 0.04;
+  }
+
+  // Завершаем поток ровно один раз на попытку воспроизведения: pause/ended/
+  // timeupdate и общий таймер не должны переключить трек дважды или завершить
+  // уже следующий трек запоздавшим событием от предыдущего.
+  function finishStreamEnd(a) {
+    if (!a || S.audio !== a || !S.streamMode) return;
+    var key = a.dataset.playKey || '';
+    if (!key || S.endKey === key) return;
+    S.endKey = key;
+    finishTrack();
+  }
+
+  // Некоторые браузеры (особенно iOS Safari) при замедленном воспроизведении
+  // потока не присылают ended: полоска доходит до конца, звук пропадает,
+  // а следующий трек не включается. Поэтому конец трека проверяем и сами.
+  function checkStreamEnd() {
+    if (!S.streamMode || !S.audio || S.starting || S.manualPause) return;
+    var a = S.audio;
+    if (!a.dataset.playKey) return;
+    if (a.ended) { finishStreamEnd(a); return; }
+    if (S.streamState !== 'playing' && S.streamState !== 'buffering' &&
+        S.streamState !== 'paused') return;
+    var d = streamDuration(a);
+    if (!(d > 0)) return;
+    // На естественной паузе в самом конце (pause без ended) допускаем
+    // чуть больший зазор; ручную паузу отсекает S.manualPause выше.
+    var eps = S.streamState === 'paused' ? 0.35 : 0.04;
+    if (a.currentTime >= d - eps) finishStreamEnd(a);
+  }
+
+  function finishYouTubeEnd() {
+    if (!S.ytMode || S.streamState === 'loading') return;
+    var key = 'yt:' + S.loadSeq;
+    if (S.endKey === key) return;
+    S.endKey = key;
+    clearInterval(S.ytPoll); S.ytPoll = null;
+    S.playing = false;
+    finishTrack();
+  }
+
+  function checkYouTubeEnd() {
+    if (!S.ytMode || !S.ytPlayer || !S.ytReady || S.starting || !S.playing) return;
+    try {
+      var st = S.ytPlayer.getPlayerState();
+      var d = S.ytPlayer.getDuration() || 0;
+      var ct = S.ytPlayer.getCurrentTime() || 0;
+      if (st === 0 || (d > 0 && ct >= d - 0.08)) finishYouTubeEnd();
+    } catch (e) {}
   }
 
   // --- Выбор и проверка зеркал -------------------------------------------
@@ -1032,6 +1112,9 @@
     if (!S.bgMode) attachAudioNode();
     stopSource();
     S.streamMode = true;
+    // Ключ этой попытки: по нему сторож конца понимает, что завершился
+    // именно текущий поток, а не запоздавшее событие прошлого трека.
+    a.dataset.playKey = String(token);
 
     var urls = S.cloud
       ? cloudStreamCandidates(track.youtube.id, track.youtube.region)
@@ -1289,6 +1372,7 @@
     // другой трек, пока предыдущий ещё грузился): старый токен устареет.
     S.starting = true;
     var token = ++S.loadSeq;
+    S.manualPause = false;
     S.streamState = 'loading';
     S.loadNote = '';
     if (track.source === 'youtube') S.streamMode = true;
@@ -1421,6 +1505,7 @@
   function pause() {
     if (S.streamMode && S.audio) {
       S.offset = S.audio.currentTime || 0;
+      S.manualPause = true;
       try { S.audio.pause(); } catch (e) {}
       S.playing = false;
       S.streamState = 'paused';
@@ -3605,6 +3690,9 @@
   applyBgMode();
   initAudioSession();
   setInterval(updateUI, 120);
+  // Сторож конца трека: страховка от пропущенного ended/ENDED на медленной
+  // скорости и в фоновых браузерах, чтобы всегда включался следующий трек.
+  setInterval(function () { checkStreamEnd(); checkYouTubeEnd(); }, 120);
 
   if (/iPad|iPhone|iPod/.test(navigator.userAgent) && !navigator.standalone) {
     els.installBtn.textContent = 'Как установить на экран';
