@@ -1,9 +1,9 @@
-﻿const CACHE = 'yt-eq-player-v36';
+﻿const CACHE = 'yt-eq-player-v37';
 const ASSETS = [
   './',
   './index.html',
-  './styles.css?v=36',
-  './app.js?v=36',
+  './styles.css?v=37',
+  './app.js?v=37',
   './mp3-worker.js',
   './shine.js',
   './shine_wasm.js',

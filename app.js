@@ -24,7 +24,7 @@
   var HOST_KEY = 'pwa-eq-player-hosts';
   var HISTORY_MAX = 100;
   // Номер сборки этой версии app.js (должен совпадать с CACHE в sw.js).
-  var APP_BUILD = 36;
+  var APP_BUILD = 37;
 
   // iPhone/iPad: Web Audio приостанавливается, когда экран блокируется,
   // поэтому по умолчанию играем обычным <audio> (фон работает, EQ — нет).
@@ -77,6 +77,8 @@
     // idle | loading | buffering | playing | paused | error
     streamState: 'idle', loadNote: '',
     bgMode: IS_IOS, lastPosState: 0,
+    // Офлайн-кэш: трек играет из сохранённого на устройстве файла.
+    offlinePlaying: false, offlineUrl: '',
     cloud: false, cloudInst: '', cloudSearchInst: '',
     // Скачанные в этой сессии треки и текущая загрузка в файл.
     saved: {},
@@ -586,6 +588,8 @@
       S.audio = null;
       S.audioNode = null;
       S.streamMode = false;
+      S.offlinePlaying = false;
+      offlineRevokeUrl();
       S.streamState = 'idle';
       S.offset = pos;
       renderTrackInfo();
@@ -596,6 +600,8 @@
     try { S.audio.pause(); } catch (e) {}
     try { S.audio.removeAttribute('src'); S.audio.load(); } catch (e) {}
     try { if (S.audioNode) S.audioNode.disconnect(); } catch (e) {}
+    S.offlinePlaying = false;
+    offlineRevokeUrl();
     S.audio = null;
     S.audioNode = null;
     S.streamMode = false;
@@ -854,6 +860,8 @@
       // Не вызываем load() с пустым src: часть браузеров (в т.ч. Safari)
       // шлёт после этого событие error, и оно ломает следующую загрузку.
     }
+    S.offlinePlaying = false;
+    offlineRevokeUrl();
     S.streamState = 'idle';
     S.loadNote = '';
     if (currentTrack()) applyTrackMeta();
@@ -1140,6 +1148,302 @@
     return left[0];
   }
 
+  // --- Офлайн-кэш прослушанных треков (IndexedDB) --------------------------
+  // Как в SoundCloud: недавно игравшие треки (и следующий в очереди) целиком
+  // сохраняются на устройстве. Без интернета приложение открывается из кэша
+  // service worker, история доступна, а сохранённые треки играют локально.
+  var OFFLINE_DB = 'yt-eq-offline-audio';
+  var OFFLINE_STORE = 'tracks';
+  var OFFLINE_INDEX_KEY = 'pwa-eq-player-offline-index';
+  var OFFLINE_MAX_TRACKS = 15;
+  var OFFLINE_MAX_TOTAL = 50 * 1024 * 1024;
+  var OFFLINE_MAX_FILE = 25 * 1024 * 1024;
+  var OFFLINE_MAX_DUR = 40 * 60;
+  var offlineDbPromise = null;
+  var offlineIndex = null;
+  var offlineQueue = [];
+  var offlineWorking = false;
+  var offlineFailed = {};
+
+  function offlineLoadIndex() {
+    if (offlineIndex) return offlineIndex;
+    offlineIndex = {};
+    try {
+      var raw = localStorage.getItem(OFFLINE_INDEX_KEY);
+      var parsed = raw ? JSON.parse(raw) : null;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) offlineIndex = parsed;
+    } catch (e) {}
+    return offlineIndex;
+  }
+
+  function offlineSaveIndex() {
+    try { localStorage.setItem(OFFLINE_INDEX_KEY, JSON.stringify(offlineIndex || {})); } catch (e) {}
+  }
+
+  function offlineIndexHas(id) {
+    return !!(id && offlineLoadIndex()[id]);
+  }
+
+  function offlineIdb() {
+    if (offlineDbPromise) return offlineDbPromise;
+    offlineDbPromise = new Promise(function (resolve, reject) {
+      if (!window.indexedDB) { reject(new Error('IndexedDB недоступен')); return; }
+      var req;
+      try { req = indexedDB.open(OFFLINE_DB, 1); } catch (e) { reject(e); return; }
+      req.onupgradeneeded = function () {
+        var db = req.result;
+        if (!db.objectStoreNames.contains(OFFLINE_STORE)) db.createObjectStore(OFFLINE_STORE, { keyPath: 'id' });
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { reject(req.error || new Error('IndexedDB')); };
+    }).catch(function (e) {
+      offlineDbPromise = null;
+      throw e;
+    });
+    return offlineDbPromise;
+  }
+
+  function offlineGet(id) {
+    return offlineIdb().then(function (db) {
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction(OFFLINE_STORE, 'readonly');
+          var req = tx.objectStore(OFFLINE_STORE).get(id);
+          req.onsuccess = function () { resolve(req.result || null); };
+          req.onerror = function () { resolve(null); };
+        } catch (e) { resolve(null); }
+      });
+    }).catch(function () { return null; });
+  }
+
+  function offlineDelete(id) {
+    return offlineIdb().then(function (db) {
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction(OFFLINE_STORE, 'readwrite');
+          tx.objectStore(OFFLINE_STORE).delete(id);
+          tx.oncomplete = function () { resolve(true); };
+          tx.onerror = function () { resolve(false); };
+          tx.onabort = function () { resolve(false); };
+        } catch (e) { resolve(false); }
+      });
+    }).catch(function () { return false; });
+  }
+
+  function offlinePut(rec) {
+    return offlineIdb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        try {
+          var tx = db.transaction(OFFLINE_STORE, 'readwrite');
+          tx.objectStore(OFFLINE_STORE).put(rec);
+          tx.oncomplete = function () { resolve(true); };
+          tx.onerror = function () { reject(tx.error || new Error('IndexedDB')); };
+          tx.onabort = function () { reject(tx.error || new Error('IndexedDB')); };
+        } catch (e) { reject(e); }
+      });
+    });
+  }
+
+  // Храним не больше 15 треков и ~60 МБ; самые старые вытесняются.
+  function offlinePrune() {
+    var idx = offlineLoadIndex();
+    var ids = Object.keys(idx);
+    ids.sort(function (a, b) { return ((idx[b] && idx[b].ts) || 0) - ((idx[a] && idx[a].ts) || 0); });
+    var total = 0;
+    var removed = false;
+    for (var i = 0; i < ids.length; i++) {
+      var e = idx[ids[i]] || {};
+      var size = Number(e.size) || 0;
+      if (i >= OFFLINE_MAX_TRACKS || total + size > OFFLINE_MAX_TOTAL) {
+        delete idx[ids[i]];
+        offlineDelete(ids[i]);
+        removed = true;
+      } else {
+        total += size;
+      }
+    }
+    if (removed) offlineSaveIndex();
+  }
+
+  function offlineTouch(id) {
+    var idx = offlineLoadIndex();
+    if (idx[id]) {
+      idx[id].ts = Date.now();
+      offlineSaveIndex();
+    }
+  }
+
+  function offlineRevokeUrl() {
+    if (S.offlineUrl) {
+      try { URL.revokeObjectURL(S.offlineUrl); } catch (e) {}
+      S.offlineUrl = '';
+    }
+  }
+
+  function offlineUiRefresh() {
+    try {
+      var hc = document.getElementById('historyCard');
+      if (hc && !hc.classList.contains('hidden')) renderHistory();
+    } catch (e) {}
+  }
+
+  function offlineCandidates(track, preferredUrl) {
+    var id = track.youtube.id;
+    var urls = [];
+    function add(u) { if (u && urls.indexOf(u) < 0) urls.push(u); }
+    if (preferredUrl && /^(\/|https?:)/i.test(preferredUrl)) add(preferredUrl);
+    if (S.cloud) {
+      cloudStreamCandidates(id, track.youtube.region).forEach(add);
+      return orderCloudUrls(urls);
+    }
+    add('/api/stream?id=' + encodeURIComponent(id));
+    return urls;
+  }
+
+  // Скачивает один трек целиком и кладёт в IndexedDB. Возвращает true при успехе.
+  async function offlineDownload(item) {
+    var track = item.track;
+    var id = item.id;
+    var urls = offlineCandidates(track, item.url);
+    for (var i = 0; i < urls.length && i < 4; i++) {
+      if (!navigator.onLine) return false;
+      if (offlineIndexHas(id)) return true;
+      var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      var timer = null;
+      try {
+        var o = { cache: 'no-store' };
+        if (ctrl) {
+          o.signal = ctrl.signal;
+          timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 60000);
+        }
+        var res = await fetch(urls[i], o);
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (!res.ok) continue;
+        var len = Number(res.headers.get('content-length')) || 0;
+        if (len > OFFLINE_MAX_FILE) return false;
+        var ctype = String(res.headers.get('content-type') || '');
+        if (/text\/html|application\/json/i.test(ctype)) continue;
+        var blob = await res.blob();
+        if (!blob || blob.size < 2048 || blob.size > OFFLINE_MAX_FILE) continue;
+        var btype = String(blob.type || ctype || '');
+        if (/text\/html|application\/json/i.test(btype)) continue;
+        var dur = Number(track.youtube.durationSec) || 0;
+        // Совсем маленький файл для длинного трека — скорее всего ошибка зеркала.
+        if (dur > 30 && blob.size < 100 * 1024) continue;
+        blob = blob.slice(0, blob.size, 'audio/mp4');
+        var rec = {
+          id: id,
+          blob: blob,
+          size: blob.size,
+          ts: Date.now(),
+          title: track.youtube.title || track.name || '',
+          channel: track.youtube.channel || '',
+          durationSec: dur,
+          thumbnail: track.youtube.thumbnail || ''
+        };
+        await offlinePut(rec);
+        var idx = offlineLoadIndex();
+        idx[id] = {
+          id: id, size: rec.size, ts: rec.ts, title: rec.title,
+          channel: rec.channel, durationSec: rec.durationSec, thumbnail: rec.thumbnail
+        };
+        offlineSaveIndex();
+        offlinePrune();
+        try {
+          if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
+        } catch (e) {}
+        offlineUiRefresh();
+        return true;
+      } catch (e) {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    return false;
+  }
+
+  function offlinePump() {
+    if (offlineWorking || !offlineQueue.length) return;
+    var item = offlineQueue.shift();
+    offlineWorking = true;
+    offlineDownload(item).then(function (ok) {
+      if (!ok) offlineFailed[item.id] = Date.now();
+    }).catch(function () {
+      offlineFailed[item.id] = Date.now();
+    }).then(function () {
+      offlineWorking = false;
+      offlinePump();
+    });
+  }
+
+  function offlineEnqueue(track, preferredUrl, highPriority) {
+    if (!track || !track.youtube || !track.youtube.id) return;
+    var id = track.youtube.id;
+    if (offlineIndexHas(id)) return;
+    if (offlineFailed[id] && Date.now() - offlineFailed[id] < 10 * 60 * 1000) return;
+    if (navigator.onLine === false) return;
+    var dur = Number(track.youtube.durationSec) || 0;
+    if (dur > OFFLINE_MAX_DUR) return; // длинные миксы не кэшируем
+    offlineQueue = offlineQueue.filter(function (q) { return q.id !== id; });
+    var item = { id: id, track: track, url: preferredUrl || '' };
+    if (highPriority) offlineQueue.unshift(item);
+    else offlineQueue.push(item);
+    offlinePump();
+  }
+
+  // Сохраняем только что заигравший трек и заранее подгружаем следующий.
+  function offlineScheduleForTrack(track, url) {
+    if (!track || track.source !== 'youtube') return;
+    offlineEnqueue(track, url && !/^blob:|^offline:/i.test(url) ? url : '', true);
+    if (track === currentTrack()) {
+      var next = S.tracks[S.index + 1];
+      if (next && next.youtube && next.youtube.id !== track.youtube.id) offlineEnqueue(next, '', false);
+    }
+  }
+
+  // Пробует запустить трек из сохранённого файла.
+  // true — заиграл, false — кэша нет/не подошёл (нужен поток), null — устарело.
+  async function startCachedPlayback(track, token) {
+    var rec = null;
+    try { rec = await offlineGet(track.youtube.id); } catch (e) {}
+    if (token !== S.loadSeq || currentTrack() !== track) return null;
+    if (!rec || !rec.blob || rec.blob.size < 2048) {
+      if (rec) {
+        offlineDelete(track.youtube.id);
+        var idx0 = offlineLoadIndex();
+        if (idx0[track.youtube.id]) { delete idx0[track.youtube.id]; offlineSaveIndex(); }
+      }
+      return false;
+    }
+    var a = ensureAudioElement();
+    if (!S.bgMode) attachAudioNode();
+    stopSource();
+    S.streamMode = true;
+    S.offlinePlaying = true;
+    offlineRevokeUrl();
+    var blobUrl = '';
+    try { blobUrl = URL.createObjectURL(rec.blob); } catch (e) { S.offlinePlaying = false; return false; }
+    S.offlineUrl = blobUrl;
+    a.dataset.playKey = String(token);
+    offlineTouch(track.youtube.id);
+    var res = await startStreamAttempt(a, blobUrl, track, token, false, 6000);
+    if (token !== S.loadSeq || currentTrack() !== track || res.status === 'stale') return null;
+    if (res.status === 'playing') {
+      updateUI();
+      offlineScheduleForTrack(track, '');
+      return true;
+    }
+    // Локальная копия не заиграла — убираем её и пробуем сеть.
+    try { a.pause(); } catch (e) {}
+    offlineRevokeUrl();
+    S.offlinePlaying = false;
+    if (res.status === 'error') {
+      offlineDelete(track.youtube.id);
+      var idx1 = offlineLoadIndex();
+      if (idx1[track.youtube.id]) { delete idx1[track.youtube.id]; offlineSaveIndex(); }
+    }
+    return false;
+  }
+
   var STREAM_START_TIMEOUT = 4500;
   var STREAM_LOCAL_TIMEOUT = 8000;
   var STREAM_RESUME_TIMEOUT = 3000;
@@ -1254,6 +1558,17 @@
     if (!S.bgMode) attachAudioNode();
     stopSource();
     S.streamMode = true;
+    // Сначала проверяем офлайн-кэш: если трек уже сохранён на устройстве,
+    // играем локальный файл (мгновенный старт и работает без интернета).
+    var cached = await startCachedPlayback(track, token);
+    if (cached === true) return;
+    if (cached === null) return;
+    S.offlinePlaying = false;
+    if (navigator.onLine === false) {
+      var offErr = new Error('offline');
+      offErr.code = 'offline';
+      throw offErr;
+    }
     // Ключ этой попытки: по нему сторож конца понимает, что завершился
     // именно текущий поток, а не запоздавшее событие прошлого трека.
     a.dataset.playKey = String(token);
@@ -1283,6 +1598,7 @@
       if (token !== S.loadSeq || currentTrack() !== track || r0.status === 'stale') return;
       if (r0.status === 'playing') {
         markHostOk(currentSrc, r0.ms);
+        offlineScheduleForTrack(track, currentSrc);
         return;
       }
       if (r0.status === 'blocked') {
@@ -1334,6 +1650,7 @@
       if (res.status === 'playing') {
         delete a.dataset.failedUrl;
         markHostOk(url, res.ms);
+        offlineScheduleForTrack(track, url);
         return;
       }
       if (res.status === 'blocked') {
@@ -1638,6 +1955,8 @@
           showError('Не удалось запустить звук. Нажмите ▶ ещё раз.');
         } else if (/blocked|unavailable|недоступ|заблок|blocked it/i.test(code)) {
           showError('Ролик недоступен. Попробуйте другой результат или включите VPN.');
+        } else if (code === 'offline' || navigator.onLine === false) {
+          showError('Нет интернета. Этот трек не сохранён на устройстве — доступны треки из кэша (отмечены «в кэше» в истории).');
         } else {
           showError('Не удалось загрузить трек. Проверьте интернет и нажмите ▶, чтобы повторить.');
         }
@@ -2443,6 +2762,7 @@
       if (h.durationSec) parts.push(fmtTime(h.durationSec));
       var ago = fmtAgo(h.playedAt);
       if (ago) parts.push(ago);
+      if (offlineIndexHas(h.id)) parts.push('в кэше');
       meta.textContent = parts.join(' · ');
       text.appendChild(title);
       text.appendChild(meta);
@@ -3370,7 +3690,7 @@
       if (state === 'loading') label = S.loadNote || 'загрузка…';
       else if (state === 'buffering') label = 'буферизация…';
       else if (state === 'paused') label = 'пауза';
-      else label = S.bgMode ? 'поток (фон)' : 'поток';
+      else label = S.offlinePlaying ? 'офлайн' : (S.bgMode ? 'поток (фон)' : 'поток');
       var sdur = S.audio ? streamDuration(S.audio) : 0;
       text = head + ' · ' + label + ' · ' + fmtTime(sdur || (t.youtube.durationSec || 0));
       if (t.alternativeOf) text += ' · альтернативная загрузка';
