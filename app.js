@@ -60,7 +60,8 @@
     source: null,
     tracks: [], index: -1,
     playing: false, starting: false, offset: 0, anchor: 0, loadSeq: 0,
-    manualPause: false, endKey: '',
+    manualPause: false, endKey: '', interrupted: false,
+    endWatchKey: '', endWatchCt: -1, endWatchAt: 0,
     speed: 1, volume: 1, preset: 'flat',
     bandCount: 10, bandFreqs: FREQ_SETS[10].slice(),
     eq: FREQ_SETS[10].map(function () { return 0; }),
@@ -535,13 +536,19 @@
       navigator.audioSession.addEventListener('statechange', function () {
         var st = navigator.audioSession.state;
         if (st === 'interrupted') {
+          S.interrupted = true;
           if (S.audio) {
             S.playing = false;
-            if (S.streamMode) { S.streamState = 'paused'; applyTrackMeta(); }
+            if (S.streamMode) {
+              S.streamState = 'paused';
+              S.offset = S.audio.currentTime || 0;
+              applyTrackMeta();
+            }
             updateUI(); updateMediaSession();
           }
-        } else if (st === 'active' && S.ctx && S.ctx.state !== 'running') {
-          S.ctx.resume().catch(function () {});
+        } else if (st === 'active') {
+          S.interrupted = false;
+          if (S.ctx && S.ctx.state !== 'running') S.ctx.resume().catch(function () {});
         }
       });
     } catch (e) {}
@@ -739,9 +746,13 @@
     a.addEventListener('playing', function () {
       if (S.audio !== a || !S.streamMode) return;
       S.manualPause = false;
+      S.interrupted = false;
       S.playing = true;
       S.streamState = 'playing';
       S.loadNote = '';
+      // Safari на iPhone после смены src/выхода из фона может сбросить
+      // скорость к 1 — возвращаем выбранную пользователем.
+      setStreamRate(sourceRate());
       recordHistoryFromTrack(currentTrack());
       applyTrackMeta();
       updateUI(); updateMediaSession();
@@ -755,21 +766,35 @@
     });
     a.addEventListener('pause', function () {
       if (S.audio !== a || !S.streamMode) return;
-      // В конце трека браузеры (в т.ч. Safari на iPhone) присылают pause
-      // раньше ended или вместо него. Не показываем «паузу»: завершение
-      // обработает finishStreamEnd (ended / сторож конца / переключение).
-      if (!S.manualPause && (a.ended || streamAtEnd(a))) return;
+      if (S.manualPause) {
+        if (S.streamState === 'playing' || S.streamState === 'buffering') {
+          S.playing = false;
+          S.streamState = 'paused';
+          applyTrackMeta();
+          updateUI(); updateMediaSession();
+        }
+        return;
+      }
+      // Пауза без действия пользователя (Safari на iPhone в конце трека или
+      // системное прерывание). В самом конце это окончание трека — сразу
+      // передаём эстафету следующему, не дожидаясь таймера (в фоне он спит).
+      if (!isInterrupted() &&
+          (a.ended || streamAtEnd(a, pausedEndTolerance(streamDuration(a))))) {
+        finishStreamEnd(a); return;
+      }
       if (S.streamState === 'playing' || S.streamState === 'buffering') {
         S.playing = false;
         S.streamState = 'paused';
+        S.offset = a.currentTime || 0;
         applyTrackMeta();
         updateUI(); updateMediaSession();
+        if (!isInterrupted()) checkStreamEnd();
       }
     });
     a.addEventListener('ended', function () {
-      if (S.audio !== a || !S.streamMode) return;
-      // Старое ended от предыдущего трека не должно завершить новый поток.
-      if (!a.ended && !streamAtEnd(a)) return;
+      if (S.audio !== a || !S.streamMode || S.starting || S.manualPause) return;
+      // Событие ended — самый надёжный признак конца, даже если duration
+      // у потока оказалась неверной; ключ попытки защищает от повторов.
       finishStreamEnd(a);
     });
     a.addEventListener('timeupdate', function () {
@@ -778,15 +803,30 @@
         if (S.audio === a && S.streamMode && !scrubbing) updateUI();
       }
     });
-    a.addEventListener('loadedmetadata', function () {
+    function onAudioMeta() {
       if (S.audio !== a || !S.streamMode) return;
       var t = currentTrack();
-      if (t && t.youtube && isFinite(a.duration) && a.duration > 0) {
-        t.youtube.durationSec = Math.round(a.duration);
-        if (S.streamState !== 'loading') applyTrackMeta();
-        updateUI();
-      }
-    });
+      var id = t && t.youtube && t.youtube.id;
+      if (!id || a.dataset.videoId !== id) return;
+      var d = Number(a.duration);
+      if (!isFinite(d) || d <= 0) return;
+      var orig = Number(t.youtube.durationSec) || 0;
+      // Не перезаписываем длительность из поиска данными потока: на iOS и
+      // потоковых зеркалах duration иногда приходит неверной (от прошлого
+      // src, обрезанной или «бесконечной»). Используем её, только если она
+      // согласуется с длительностью трека из поиска.
+      if (orig > 0 && Math.abs(d - orig) > Math.max(5, orig * 0.15)) return;
+      a.dataset.metaId = id;
+      a.dataset.metaDur = String(d);
+      // В durationSec трека (его показывают история/очередь/плеер) значение
+      // из потока не пишем: там должна оставаться длительность из поиска.
+      setStreamRate(sourceRate());
+      if (S.streamState !== 'loading') applyTrackMeta();
+      updateUI();
+    }
+    a.addEventListener('loadedmetadata', onAudioMeta);
+    a.addEventListener('durationchange', onAudioMeta);
+    a.addEventListener('canplay', onAudioMeta);
     a.addEventListener('error', function () {
       if (S.audio !== a || !S.streamMode) return;
       // Во время перебора зеркал ошибку обрабатывает startStreamPlayback.
@@ -805,6 +845,8 @@
   function stopStream() {
     S.streamMode = false;
     S.manualPause = false;
+    S.interrupted = false;
+    S.endWatchKey = ''; S.endWatchCt = -1; S.endWatchAt = 0;
     if (S.audio) {
       try { S.audio.pause(); } catch (e) {}
       // Не вызываем load() с пустым src: часть браузеров (в т.ч. Safari)
@@ -822,26 +864,69 @@
     try { S.audio.preservesPitch = false; } catch (e) {}
     try { S.audio.mozPreservesPitch = false; } catch (e) {}
     try { S.audio.webkitPreservesPitch = false; } catch (e) {}
+    // defaultPlaybackRate тоже нужен: при смене src некоторые браузеры
+    // (в т.ч. Safari) сбрасывают скорость к нему.
+    try { S.audio.defaultPlaybackRate = rate; } catch (e) {}
     try { S.audio.playbackRate = rate; } catch (e) {}
   }
 
-  function streamDuration(a) {
-    if (a && isFinite(a.duration) && a.duration > 0) return a.duration;
-    try {
-      if (a && a.seekable && a.seekable.length) {
-        var end = a.seekable.end(a.seekable.length - 1);
-        if (isFinite(end) && end > 0) return end;
-      }
-    } catch (e) {}
+  function metaDuration() {
     var t = currentTrack();
-    return (t && t.youtube && Number(t.youtube.durationSec)) || 0;
+    return (t && t.youtube && Math.max(0, Number(t.youtube.durationSec) || 0)) || 0;
   }
 
-  function streamAtEnd(a) {
+  // Системное прерывание (звонок, Siri, другое приложение) не должно
+  // выглядеть как «трек закончился» и переключать музыку.
+  function isInterrupted() {
+    if (S.interrupted) return true;
+    try {
+      if (navigator.audioSession && navigator.audioSession.state === 'interrupted') return true;
+    } catch (e) {}
+    return false;
+  }
+
+  // Длительность именно текущего загруженного потока. Пока метаданные нового
+  // трека не пришли, a.duration ещё хранит длину предыдущего — не используем её.
+  function audioDuration(a) {
+    a = a || S.audio;
+    if (!a || !a.dataset || !a.dataset.metaId) return 0;
+    var t = currentTrack();
+    var id = t && t.youtube && t.youtube.id;
+    if (!id || a.dataset.metaId !== id || a.dataset.videoId !== id) return 0;
+    var d = Number(a.dataset.metaDur);
+    return isFinite(d) && d > 0 ? d : 0;
+  }
+
+  function streamDuration(a) {
+    var dAudio = audioDuration(a);
+    var dMeta = metaDuration();
+    if (dAudio > 0 && dMeta > 0) {
+      // Если поток рапортует длину, сильно отличную от длительности трека
+      // (iOS и потоковые зеркала иногда отдают неверный duration) — верим
+      // метаданным трека, иначе можно закончить трек раньше времени.
+      if (Math.abs(dAudio - dMeta) > Math.max(4, dMeta * 0.12)) return dMeta;
+      return dAudio;
+    }
+    return dAudio || dMeta || 0;
+  }
+
+  function streamEndTolerance(d) {
+    d = Number(d) || 0;
+    return Math.min(2, Math.max(0.75, d * 0.05));
+  }
+
+  // Допуск для «естественной паузы» в конце (браузер остановился, не прислав
+  // ended): поток может быть на пару секунд короче метаданных.
+  function pausedEndTolerance(d) {
+    d = Number(d) || 0;
+    return Math.min(6, Math.max(2, d * 0.04));
+  }
+
+  function streamAtEnd(a, extra) {
     if (!a) return false;
     if (a.ended) return true;
     var d = streamDuration(a);
-    return d > 0 && a.currentTime >= d - 0.04;
+    return d > 0 && (Number(a.currentTime) || 0) >= d - (extra == null ? 0.04 : extra);
   }
 
   // Завершаем поток ровно один раз на попытку воспроизведения: pause/ended/
@@ -857,20 +942,53 @@
 
   // Некоторые браузеры (особенно iOS Safari) при замедленном воспроизведении
   // потока не присылают ended: полоска доходит до конца, звук пропадает,
-  // а следующий трек не включается. Поэтому конец трека проверяем и сами.
+  // а следующий трек не включается. Поэтому конец трека проверяем и сами:
+  // по длительности, по естественной паузе в конце и по остановке позиции.
   function checkStreamEnd() {
-    if (!S.streamMode || !S.audio || S.starting || S.manualPause) return;
+    if (!S.streamMode || !S.audio || S.starting) return;
     var a = S.audio;
-    if (!a.dataset.playKey) return;
+    var key = a.dataset.playKey || '';
+    if (!key) return;
+    if (S.manualPause || isInterrupted()) { S.endWatchKey = ''; return; }
     if (a.ended) { finishStreamEnd(a); return; }
     if (S.streamState !== 'playing' && S.streamState !== 'buffering' &&
         S.streamState !== 'paused') return;
+    var ct = Number(a.currentTime) || 0;
+    var dAudio = audioDuration(a);
+    var dMeta = metaDuration();
     var d = streamDuration(a);
     if (!(d > 0)) return;
-    // На естественной паузе в самом конце (pause без ended) допускаем
-    // чуть больший зазор; ручную паузу отсекает S.manualPause выше.
-    var eps = S.streamState === 'paused' ? 0.35 : 0.04;
-    if (a.currentTime >= d - eps) finishStreamEnd(a);
+    var now = Date.now();
+    if (S.endWatchKey !== key) {
+      S.endWatchKey = key; S.endWatchCt = ct; S.endWatchAt = now;
+    } else if (ct > S.endWatchCt + 0.002) {
+      S.endWatchCt = ct; S.endWatchAt = now;
+    }
+    var pausedAtEnd = S.streamState === 'paused' && a.paused;
+    // Дошли до конца по длительности (обычный случай и пропавший ended).
+    if (ct >= d - (pausedAtEnd ? pausedEndTolerance(d) : 0.12)) {
+      finishStreamEnd(a); return;
+    }
+    var frozen = now - S.endWatchAt;
+    if (frozen < 1200 || ct <= 0.25) return;
+    // Ручную паузу и прерывания отсекают проверки выше. Естественная пауза
+    // или зависание в самом конце: поток мог замолчать, не дойдя до
+    // заявленной длины (например, реальный поток короче метаданных).
+    var near = Math.min(2, Math.max(0.5, d * 0.05));
+    var nearAudio = dAudio > 0 && ct >= dAudio - near;
+    var nearMeta = dMeta > 0 && ct >= dMeta - near;
+    if (pausedAtEnd && (nearAudio || nearMeta || ct >= d - pausedEndTolerance(d))) {
+      finishStreamEnd(a); return;
+    }
+    // Играет/буферизуется, но позиция замерла (a.paused при этом false) в
+    // конце трека: ждём чуть дольше, чтобы не принять короткую буферизацию
+    // за конец, но всё же завершаем трек, даже если ended не пришёл.
+    var stuckAfter = S.streamState === 'playing' ? 2000
+      : (S.streamState === 'buffering' ? 5000 : 0);
+    if (stuckAfter && frozen >= stuckAfter &&
+        (ct >= d - Math.max(near, 2.5) || nearAudio || nearMeta)) {
+      finishStreamEnd(a);
+    }
   }
 
   function finishYouTubeEnd() {
@@ -980,7 +1098,7 @@
       var timer = setTimeout(function () {
         if (ctrl) { try { ctrl.abort(); } catch (e) {} }
         finish(null);
-      }, 3500);
+      }, 2500);
       fetch(url, {
         headers: { Range: 'bytes=0-127' },
         cache: 'no-store',
@@ -1020,20 +1138,23 @@
     return left[0];
   }
 
-  var STREAM_START_TIMEOUT = 5000;
+  var STREAM_START_TIMEOUT = 4500;
   var STREAM_LOCAL_TIMEOUT = 8000;
   var STREAM_RESUME_TIMEOUT = 3000;
-  var STREAM_TOTAL_BUDGET = 11000;
+  var STREAM_TOTAL_BUDGET = 14000;
   var PLAY_GUARD_MS = 28000;
 
   // Одна попытка запуска потока. Возвращает промис, который всегда
   // разрешается статусом: playing | error | timeout | blocked | stale.
   // play() вызывается синхронно — это важно для пользовательского жеста на iOS.
-  function startStreamAttempt(a, url, track, token, resume) {
+  function startStreamAttempt(a, url, track, token, resume, timeoutMs) {
     var t0 = Date.now();
     if (!resume) {
       a.dataset.videoId = track.youtube.id;
       a.dataset.streamUrl = url;
+      // Старые метаданные (и старая duration) к новому src не относятся.
+      delete a.dataset.metaId;
+      a.dataset.metaDur = '';
       // Присвоение src само запускает загрузку. Вызов load() сразу после
       // него прерывает play() (AbortError) — поэтому его здесь нет.
       a.src = url;
@@ -1047,8 +1168,32 @@
     var done = false, resolveFn;
     var promise = new Promise(function (resolve) { resolveFn = resolve; });
     var limit = resume ? STREAM_RESUME_TIMEOUT
-      : (S.cloud ? STREAM_START_TIMEOUT : STREAM_LOCAL_TIMEOUT);
+      : (timeoutMs || (S.cloud ? STREAM_START_TIMEOUT : STREAM_LOCAL_TIMEOUT));
     var timer = null;
+    var extraLeft = !resume && S.cloud ? 2 : 0;
+    function armTimer(ms) {
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        if (done) return;
+        if (stale()) { finish('stale'); return; }
+        if (!a.paused && a.currentTime > 0.05) { finish('playing'); return; }
+        var rs = a.readyState;
+        var ahead = 0;
+        try {
+          var b = a.buffered;
+          if (b && b.length) ahead = b.end(b.length - 1) - (a.currentTime || 0);
+        } catch (e) {}
+        // Медленная мобильная сеть: поток уже реально грузится (есть
+        // метаданные/буфер), не обрываем его на полпути к другим зеркалам —
+        // даём ещё немного времени, но не бесконечно.
+        if (extraLeft > 0 && !a.paused && !a.error && (rs >= 2 || ahead > 0.2)) {
+          extraLeft--;
+          armTimer(3500);
+          return;
+        }
+        finish('timeout');
+      }, ms);
+    }
 
     function cleanup() {
       clearTimeout(timer);
@@ -1067,12 +1212,7 @@
 
     a.addEventListener('playing', onPlaying);
     a.addEventListener('error', onErr);
-    timer = setTimeout(function () {
-      if (done) return;
-      if (stale()) { finish('stale'); return; }
-      if (!a.paused && a.currentTime > 0.05) { finish('playing'); return; }
-      finish('timeout');
-    }, limit);
+    armTimer(limit);
 
     var played = null;
     try { played = a.play(); } catch (e) { finish('error'); }
@@ -1107,7 +1247,7 @@
     return promise;
   }
 
-  async function startStreamPlayback(track, token) {
+  async function startStreamPlayback(track, token, opts) {
     var a = ensureAudioElement();
     if (!S.bgMode) attachAudioNode();
     stopSource();
@@ -1115,6 +1255,8 @@
     // Ключ этой попытки: по нему сторож конца понимает, что завершился
     // именно текущий поток, а не запоздавшее событие прошлого трека.
     a.dataset.playKey = String(token);
+    var attemptTimeout = opts && opts.timeout;
+    var budget = (opts && opts.budget) || STREAM_TOTAL_BUDGET;
 
     var urls = S.cloud
       ? cloudStreamCandidates(track.youtube.id, track.youtube.region)
@@ -1155,21 +1297,28 @@
     if (tried0 && currentSrc) tried[currentSrc] = 1;
     var probeMap = null;
     var probePromise = null;
-    var deadline = Date.now() + STREAM_TOTAL_BUDGET;
+    var deadline = Date.now() + budget;
     var lastStatus = '';
+
+    // Пока пробуем первое зеркало, в фоне проверяем остальные. Если первое
+    // не сработает, следующей берём не «следующую по списку», а самую
+    // быструю из ответивших — переключение занимает меньше секунды.
+    if (S.cloud && urls.length > 1) {
+      probeMap = {};
+      probePromise = new Promise(function (resolve) {
+        setTimeout(function () {
+          if (token !== S.loadSeq || currentTrack() !== track) { resolve(probeMap); return; }
+          probeCloudHosts(pending.filter(function (u) { return !tried[u]; }), probeMap).then(resolve);
+        }, 400);
+      });
+    }
 
     for (var n = 0; n < pending.length; n++) {
       if (token !== S.loadSeq || currentTrack() !== track) return;
       if (Date.now() > deadline) break;
 
-      // После первой неудачи параллельно проверяем оставшиеся зеркала:
-      // следующей выбирается не «следующая по списку», а самая быстрая.
-      if (n > 0 && S.cloud && urls.length > 1) {
-        if (!probeMap) {
-          probeMap = {};
-          probePromise = probeCloudHosts(pending.filter(function (u) { return !tried[u]; }), probeMap);
-        }
-        if (probePromise) await Promise.race([probePromise, delay(1400)]);
+      if (n > 0 && probePromise) {
+        await Promise.race([probePromise, delay(1400)]);
         if (token !== S.loadSeq || currentTrack() !== track) return;
       }
 
@@ -1177,7 +1326,7 @@
       if (!url) break;
       tried[url] = 1;
 
-      var res = await startStreamAttempt(a, url, track, token, false);
+      var res = await startStreamAttempt(a, url, track, token, false, attemptTimeout);
       if (token !== S.loadSeq || currentTrack() !== track || res.status === 'stale') return;
 
       if (res.status === 'playing') {
@@ -1189,6 +1338,7 @@
         a.dataset.failedUrl = url;
         var be = new Error('autoplay blocked'); be.code = 'blocked'; throw be;
       }
+
 
       lastStatus = res.status;
       a.dataset.failedUrl = url;
@@ -1289,17 +1439,9 @@
       var title = track.name || (track.youtube && track.youtube.title) || '';
       var channel = (track.youtube && track.youtube.channel) || '';
       if (S.cloud) {
-        // В облаке ищем другую загрузку того же трека через то же зеркало.
-        var queries = [];
-        if (title) queries.push(title);
-        if (channel && title) queries.push(channel + ' ' + title);
-        for (var qi = 0; qi < queries.length; qi++) {
-          var found = await cloudSearch(queries[qi], 12, { timeout: 4500, hedge: 1200, noExtras: true });
-          var list = (found && found.items) || [];
-          for (var i = 0; i < list.length; i++) {
-            if (isGoodAlternative(track, list[i])) return list[i];
-          }
-        }
+        // В облаке «альтернативная загрузка» — это поиск другого ролика через
+        // то же зеркало. Он только затягивал загрузку и подсовывал чужое
+        // видео, поэтому в облаке сразу сообщаем об ошибке, без подмены.
         return null;
       }
       var q = new URLSearchParams({
@@ -1410,12 +1552,16 @@
         } catch (streamErr) {
           if (token !== S.loadSeq || currentTrack() !== track) return;
           if (streamErr && streamErr.code === 'blocked') throw streamErr;
-          // Поток не сработал — ищем доступную альтернативу.
-          S.loadNote = 'поток не отвечает, ищу другую загрузку…';
-          applyTrackMeta(); updateUI();
           var alt = null;
-          try { alt = await findAlternative(track); } catch (e) {}
-          if (token !== S.loadSeq || currentTrack() !== track) return;
+          // Подмена трека на «похожий» осталась только для локального
+          // сервера (yt-dlp). В облаке её нет: только сам трек и быстрая
+          // понятная ошибка, если зеркало его не отдаёт.
+          if (!S.cloud) {
+            S.loadNote = 'поток не отвечает, ищу другую загрузку…';
+            applyTrackMeta(); updateUI();
+            try { alt = await findAlternative(track); } catch (e) {}
+            if (token !== S.loadSeq || currentTrack() !== track) return;
+          }
           if (alt) {
             console.warn('Using playable alternative:', alt.id, alt.title);
             var orig = {
@@ -1454,9 +1600,10 @@
           }
           if (!alt) {
             if (token !== S.loadSeq || currentTrack() !== track) return;
-            if (S.bgMode) {
-              // В фоновом режиме iPhone скрытый YouTube-плеер не запустится
-              // без жеста и не выживет при блокировке экрана — сразу ошибка.
+            if (S.bgMode || S.cloud) {
+              // В фоновом режиме iPhone (и в облаке на десктопе, где
+              // YouTube-iframe всё равно часто недоступен) не тратим время
+              // на скрытый плеер — сразу понятная ошибка.
               throw new Error('stream');
             }
             stopStream();
@@ -1531,11 +1678,14 @@
 
   function togglePlay() { S.playing ? pause() : play(); }
 
-  // Идёт ли воспроизведение или попытка его начать (важно для «следующий»
-  // и переключения треков, пока текущий ещё грузится).
+  // Плеер «в работе»: играет, грузится, стоит на паузе или словил ошибку.
+  // Важно для «следующий»/«предыдущий» (в т.ч. с экрана блокировки): после
+  // паузы или красной ошибки кнопка должна не просто выбрать трек, а
+  // запустить его. После «Стоп» (streamState/idle) — только выбрать.
   function isPlayActive() {
-    return !!(S.playing || S.starting || S.streamState === 'loading' ||
-      S.streamState === 'buffering' || S.ytMode);
+    if (S.playing || S.starting || S.streamMode || S.ytMode) return true;
+    var st = S.streamState;
+    return st === 'loading' || st === 'buffering' || st === 'paused' || st === 'error';
   }
 
   function stop() {
@@ -1558,7 +1708,15 @@
     } else if (S.jam.active) {
       jamContinue();
     } else {
+      // Очередь закончилась (или джем выключен): останавливаемся, но ▶
+      // должен заново запустить этот трек с начала, а не упираться в конец.
       S.offset = 0;
+      if (S.audio) {
+        try { S.audio.currentTime = 0; } catch (e) {}
+      }
+      S.playing = false;
+      S.streamState = 'idle';
+      applyTrackMeta();
       updateUI();
       updateMediaSession();
     }
@@ -1566,7 +1724,7 @@
 
   function seekTo(sec) {
     if (S.streamMode && S.audio) {
-      var sdur = isFinite(S.audio.duration) ? S.audio.duration : 0;
+      var sdur = streamDuration(S.audio);
       var starget = clamp(sec, 0, sdur || sec);
       try { S.audio.currentTime = starget; } catch (e) {}
       S.offset = starget;
@@ -1627,8 +1785,10 @@
 
   function stepTrack(dir) {
     if (!S.tracks.length) return;
-    var wasPlaying = isPlayActive();
-    selectTrack(S.index + dir, wasPlaying);
+    // «Следующий»/«Предыдущий» всегда запускают выбранный трек — и во время
+    // паузы, и после красной ошибки, и после конца очереди, и с экрана
+    // блокировки (Media Session).
+    selectTrack(S.index + dir, true);
   }
 
   // --- Скачивание трека в файл (MP3) ---------------------------------------
@@ -3189,7 +3349,7 @@
       else if (state === 'buffering') label = 'буферизация…';
       else if (state === 'paused') label = 'пауза';
       else label = S.bgMode ? 'поток (фон)' : 'поток';
-      var sdur = (S.audio && isFinite(S.audio.duration)) ? S.audio.duration : 0;
+      var sdur = S.audio ? streamDuration(S.audio) : 0;
       text = head + ' · ' + label + ' · ' + fmtTime(sdur || (t.youtube.durationSec || 0));
       if (t.alternativeOf) text += ' · альтернативная загрузка';
     } else {
@@ -3374,7 +3534,7 @@
     els.miniPlay.setAttribute('aria-label', busy ? 'Загрузка' : (S.playing ? 'Пауза' : 'Воспроизвести'));
     var dur = 0, pos = 0;
     if (S.streamMode && S.audio) {
-      dur = isFinite(S.audio.duration) ? S.audio.duration : 0;
+      dur = streamDuration(S.audio);
       pos = S.audio.currentTime || 0;
     } else if (S.ytMode && S.ytPlayer && S.ytReady) {
       try { dur = S.ytPlayer.getDuration() || 0; pos = S.ytPlayer.getCurrentTime() || 0; } catch (e) {}
@@ -3392,7 +3552,7 @@
     if (now - S.lastPosState < 900) return;
     var dur = 0, pos = 0;
     if (S.streamMode && S.audio) {
-      dur = isFinite(S.audio.duration) ? S.audio.duration : 0;
+      dur = streamDuration(S.audio);
       pos = S.audio.currentTime || 0;
     } else if (S.ytMode && S.ytPlayer && S.ytReady) {
       try { dur = S.ytPlayer.getDuration() || 0; pos = S.ytPlayer.getCurrentTime() || 0; } catch (e) {}
@@ -3415,11 +3575,11 @@
   function updateUI() {
     var track = currentTrack();
     var buffer = currentBuffer();
-    var dur = buffer ? buffer.duration : 0;
+    var dur = buffer ? buffer.duration
+      : (track && track.youtube ? (track.youtube.durationSec || 0) : 0);
     var pos = currentPos();
     if (S.streamMode && S.audio) {
-      dur = isFinite(S.audio.duration) ? S.audio.duration
-        : (track && track.youtube ? (track.youtube.durationSec || 0) : 0);
+      dur = streamDuration(S.audio);
       pos = S.audio.currentTime || 0;
     } else if (S.ytMode && S.ytPlayer && S.ytReady) {
       try { dur = S.ytPlayer.getDuration() || dur; } catch (e) {}
@@ -3443,7 +3603,7 @@
 
   function commitSeek() {
     if (S.streamMode && S.audio) {
-      var sdur = isFinite(S.audio.duration) ? S.audio.duration : 0;
+      var sdur = streamDuration(S.audio);
       if (sdur) seekTo(Number(els.seek.value) / 1000 * sdur);
       return;
     }
@@ -3595,7 +3755,7 @@
     if (S.restoring) return;
     scrubbing = true;
     if (S.streamMode && S.audio) {
-      var sdur2 = isFinite(S.audio.duration) ? S.audio.duration : 0;
+      var sdur2 = streamDuration(S.audio);
       if (sdur2) els.curTime.textContent = fmtTime(Number(els.seek.value) / 1000 * sdur2);
       return;
     }
@@ -3659,8 +3819,21 @@
 
   if ('serviceWorker' in navigator && /^https?:/.test(location.protocol)) {
     window.addEventListener('load', function () {
-      navigator.serviceWorker.register('./sw.js').catch(function (err) {
+      var hadController = !!navigator.serviceWorker.controller;
+      navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then(function (reg) {
+        // Проверяем обновление при каждом запуске PWA, не дожидаясь
+        // многочасового кэша браузера.
+        try { reg.update(); } catch (e) {}
+      }).catch(function (err) {
         console.warn('Service worker не зарегистрирован', err);
+      });
+      navigator.serviceWorker.addEventListener('controllerchange', function () {
+        // Первая установка SW (страницы ещё не были под его контролем) —
+        // просто запоминаем. А при обновлении, если ничего не играет,
+        // перезагружаемся, чтобы сразу работать на новой версии.
+        if (!hadController) { hadController = true; return; }
+        if (S.playing || S.starting || S.streamMode || S.ytMode) return;
+        location.reload();
       });
     });
   }
