@@ -3535,7 +3535,7 @@
     var dur = 0, pos = 0;
     if (S.streamMode && S.audio) {
       dur = streamDuration(S.audio);
-      pos = S.audio.currentTime || 0;
+      pos = (S.streamState === 'loading' && !audioDuration(S.audio)) ? 0 : (S.audio.currentTime || 0);
     } else if (S.ytMode && S.ytPlayer && S.ytReady) {
       try { dur = S.ytPlayer.getDuration() || 0; pos = S.ytPlayer.getCurrentTime() || 0; } catch (e) {}
     } else {
@@ -3553,7 +3553,7 @@
     var dur = 0, pos = 0;
     if (S.streamMode && S.audio) {
       dur = streamDuration(S.audio);
-      pos = S.audio.currentTime || 0;
+      pos = (S.streamState === 'loading' && !audioDuration(S.audio)) ? 0 : (S.audio.currentTime || 0);
     } else if (S.ytMode && S.ytPlayer && S.ytReady) {
       try { dur = S.ytPlayer.getDuration() || 0; pos = S.ytPlayer.getCurrentTime() || 0; } catch (e) {}
     } else {
@@ -3580,7 +3580,8 @@
     var pos = currentPos();
     if (S.streamMode && S.audio) {
       dur = streamDuration(S.audio);
-      pos = S.audio.currentTime || 0;
+      // Пока грузится новый трек, currentTime ещё может быть от предыдущего.
+      pos = (S.streamState === 'loading' && !audioDuration(S.audio)) ? 0 : (S.audio.currentTime || 0);
     } else if (S.ytMode && S.ytPlayer && S.ytReady) {
       try { dur = S.ytPlayer.getDuration() || dur; } catch (e) {}
       try { pos = S.ytPlayer.getCurrentTime() || pos; } catch (e) {}
