@@ -3667,8 +3667,12 @@
     bind('stop', stop);
     bind('previoustrack', function () { stepTrack(-1); });
     bind('nexttrack', function () { stepTrack(1); });
-    bind('seekbackward', function (d) { seekTo(currentPos() - ((d && d.seekOffset) || 10)); });
-    bind('seekforward', function (d) { seekTo(currentPos() + ((d && d.seekOffset) || 10)); });
+    // На iPhone (экран блокировки / Пункт управления) кнопки перемотки
+    // «±15 с» появляются, если зарегистрированы seekbackward/seekforward, и
+    // заменяют собой переключение треков. Явно отключаем их, чтобы в фоновом
+    // плеере были «назад»/«вперёд» по трекам, а не перемотка.
+    bind('seekbackward', null);
+    bind('seekforward', null);
     bind('seekto', function (d) {
       if (d && typeof d.seekTime === 'number') seekTo(d.seekTime);
     });
