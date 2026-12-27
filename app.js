@@ -23,6 +23,8 @@
   var HIST_KEY = 'pwa-eq-player-history';
   var HOST_KEY = 'pwa-eq-player-hosts';
   var HISTORY_MAX = 100;
+  // Номер сборки этой версии app.js (должен совпадать с CACHE в sw.js).
+  var APP_BUILD = 36;
 
   // iPhone/iPad: Web Audio приостанавливается, когда экран блокируется,
   // поэтому по умолчанию играем обычным <audio> (фон работает, EQ — нет).
@@ -3653,6 +3655,10 @@
             ] : []
       });
       navigator.mediaSession.playbackState = S.playing ? 'playing' : 'paused';
+      // На iOS обработчики надёжно подхватываются, когда аудиосессия уже
+      // активна (трек играет), поэтому обновляем их при каждой смене трека
+      // и статуса, а не только один раз при загрузке страницы.
+      setupMediaSession();
       updatePositionState();
     } catch (e) {}
   }
@@ -3667,12 +3673,10 @@
     bind('stop', stop);
     bind('previoustrack', function () { stepTrack(-1); });
     bind('nexttrack', function () { stepTrack(1); });
-    // На iPhone (экран блокировки / Пункт управления) кнопки перемотки
-    // «±15 с» появляются, если зарегистрированы seekbackward/seekforward, и
-    // заменяют собой переключение треков. Явно отключаем их, чтобы в фоновом
-    // плеере были «назад»/«вперёд» по трекам, а не перемотка.
-    bind('seekbackward', null);
-    bind('seekforward', null);
+    // ВАЖНО: seekbackward/seekforward здесь не регистрируем и вообще не
+    // трогаем. На iPhone (экран блокировки / Пункт управления) наличие этих
+    // двух обработчиков заставляет iOS показывать круговые стрелки «±10 с»
+    // ВМЕСТО кнопок переключения треков. Без них остаются «назад»/«вперёд».
     bind('seekto', function (d) {
       if (d && typeof d.seekTime === 'number') seekTo(d.seekTime);
     });
@@ -3845,10 +3849,50 @@
   if ('serviceWorker' in navigator && /^https?:/.test(location.protocol)) {
     window.addEventListener('load', function () {
       var hadController = !!navigator.serviceWorker.controller;
+      var pendingUpdate = false;
+
+      function isBusy() {
+        return !!(S.playing || S.starting || S.streamMode || S.ytMode);
+      }
+
+      function reloadNow() {
+        if (isBusy()) { pendingUpdate = true; return; }
+        // Защита от зацикливания: не чаще одного принудительного обновления
+        // за 30 секунд (вдруг сеть отдала старый index.html).
+        var last = 0;
+        try { last = Number(sessionStorage.getItem('pwa-eq-reload')) || 0; } catch (e) {}
+        if (Date.now() - last < 30000) return;
+        try { sessionStorage.setItem('pwa-eq-reload', String(Date.now())); } catch (e) {}
+        location.reload();
+      }
+
+      // Если новая версия уже лежит на сервере, а PWA была возвращена из фона
+      // (iOS не перезагружает страницу сам), подтягиваем обновление сами —
+      // как только ничего не играет. Иначе на экране блокировки остаются
+      // старые кнопки/обработчики.
+      function checkForUpdate() {
+        if (document.visibilityState === 'hidden') return;
+        try {
+          var p = navigator.serviceWorker.getRegistration();
+          if (p && p.then) p.then(function (reg) { if (reg && reg.update) reg.update(); }).catch(function () {});
+        } catch (e) {}
+        fetch('./sw.js?t=' + Date.now(), { cache: 'no-store' }).then(function (r) {
+          return r.text();
+        }).then(function (txt) {
+          var m = txt.match(/yt-eq-player-v(\d+)/);
+          if (!m) return;
+          if (Number(m[1]) > APP_BUILD) {
+            if (isBusy()) { pendingUpdate = true; return; }
+            reloadNow();
+          }
+        }).catch(function () {});
+      }
+
       navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then(function (reg) {
         // Проверяем обновление при каждом запуске PWA, не дожидаясь
         // многочасового кэша браузера.
         try { reg.update(); } catch (e) {}
+        checkForUpdate();
       }).catch(function (err) {
         console.warn('Service worker не зарегистрирован', err);
       });
@@ -3857,9 +3901,21 @@
         // просто запоминаем. А при обновлении, если ничего не играет,
         // перезагружаемся, чтобы сразу работать на новой версии.
         if (!hadController) { hadController = true; return; }
-        if (S.playing || S.starting || S.streamMode || S.ytMode) return;
-        location.reload();
+        if (isBusy()) { pendingUpdate = true; return; }
+        reloadNow();
       });
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') checkForUpdate();
+      });
+      window.addEventListener('online', checkForUpdate);
+      window.addEventListener('pageshow', checkForUpdate);
+      setInterval(function () {
+        if (pendingUpdate) {
+          pendingUpdate = false;
+          if (!isBusy()) reloadNow();
+        }
+      }, 5000);
+      setInterval(checkForUpdate, 300000);
     });
   }
 
