@@ -2464,30 +2464,39 @@
   }
 
   function playHistoryItem(id) {
-    var item = null;
+    var idx = -1;
     for (var i = 0; i < S.history.length; i++) {
-      if (S.history[i].id === id) { item = S.history[i]; break; }
+      if (S.history[i].id === id) { idx = i; break; }
     }
-    if (!item) return;
+    if (idx < 0) return;
     S.jam.active = false;
-    var found = -1;
-    for (var k = 0; k < S.tracks.length; k++) {
-      if (S.tracks[k].youtube && S.tracks[k].youtube.id === item.id) { found = k; break; }
-    }
-    if (found < 0) {
-      S.tracks.push(makeTrack(item));
-      found = S.tracks.length - 1;
-    }
-    selectTrack(found, true);
+    // Вся история становится очередью воспроизведения: выбранный трек
+    // играет первым, дальше по списку автоматически включается следующий,
+    // а кнопки «назад/вперёд» листают историю.
+    S.tracks = S.history.map(makeTrack);
+    selectTrack(idx, true);
   }
 
   function playResult(item) {
-    // Если трек уже есть в очереди — просто переключаемся на него,
-    // чтобы история и кнопки «назад/вперёд» не заполнялись копиями.
     S.jam.active = false;
-    for (var i = 0; i < S.tracks.length; i++) {
-      if (S.tracks[i].youtube && S.tracks[i].youtube.id === item.id) {
-        selectTrack(i, true);
+    // Плейлист = текущая выдача поиска: выбранный трек играет первым,
+    // следующий/предыдущий и автопереход идут по результатам поиска.
+    var list = S.results && S.results.length ? S.results : null;
+    if (list && item && item.id) {
+      var idx = -1;
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] && list[i].id === item.id) { idx = i; break; }
+      }
+      if (idx >= 0) {
+        S.tracks = list.map(makeTrack);
+        selectTrack(idx, true);
+        return;
+      }
+    }
+    // Запасной путь, если список результатов уже сменился.
+    for (var k = 0; k < S.tracks.length; k++) {
+      if (S.tracks[k].youtube && S.tracks[k].youtube.id === item.id) {
+        selectTrack(k, true);
         return;
       }
     }
@@ -3001,6 +3010,17 @@
 
   function playJamItem(item) {
     S.jam.active = true;
+    // Плейлист = вся подборка джема, начиная с выбранного трека: следующий
+    // и предыдущий листают рекомендации, а в конце джем сам продолжит подбор.
+    if (S.jam.items && S.jam.items.length) {
+      for (var j = 0; j < S.jam.items.length; j++) {
+        if (S.jam.items[j] && S.jam.items[j].id === item.id) {
+          S.tracks = S.jam.items.map(makeTrack);
+          selectTrack(j, true);
+          return;
+        }
+      }
+    }
     var found = -1;
     for (var i = 0; i < S.tracks.length; i++) {
       if (S.tracks[i].youtube && S.tracks[i].youtube.id === item.id) { found = i; break; }
