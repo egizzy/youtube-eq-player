@@ -24,7 +24,7 @@
   var HOST_KEY = 'pwa-eq-player-hosts';
   var HISTORY_MAX = 100;
   // Номер сборки этой версии app.js (должен совпадать с CACHE в sw.js).
-  var APP_BUILD = 37;
+  var APP_BUILD = 38;
 
   // iPhone/iPad: Web Audio приостанавливается, когда экран блокируется,
   // поэтому по умолчанию играем обычным <audio> (фон работает, EQ — нет).
@@ -79,6 +79,9 @@
     bgMode: IS_IOS, lastPosState: 0,
     // Офлайн-кэш: трек играет из сохранённого на устройстве файла.
     offlinePlaying: false, offlineUrl: '',
+    // Пользователь хочет, чтобы музыка играла (для восстановления после
+    // фоновых сбоев iOS, когда приложение снова становится видимым).
+    wantPlay: false,
     cloud: false, cloudInst: '', cloudSearchInst: '',
     // Скачанные в этой сессии треки и текущая загрузка в файл.
     saved: {},
@@ -553,6 +556,9 @@
         } else if (st === 'active') {
           S.interrupted = false;
           if (S.ctx && S.ctx.state !== 'running') S.ctx.resume().catch(function () {});
+          // После звонка/прерывания возвращаем звук, если пользователь его
+          // не ставил на паузу.
+          setTimeout(resumeWantedPlayback, 0);
         }
       });
     } catch (e) {}
@@ -791,6 +797,9 @@
         finishStreamEnd(a); return;
       }
       if (S.streamState === 'playing' || S.streamState === 'buffering') {
+        // Пауза без нашего участия (вынули наушники, системный жест и т.п.)
+        // — не возобновляем её самовольно при возврате в приложение.
+        if (!isInterrupted()) S.wantPlay = false;
         S.playing = false;
         S.streamState = 'paused';
         S.offset = a.currentTime || 0;
@@ -850,18 +859,29 @@
     return a;
   }
 
-  function stopStream() {
+  function stopStream(opts) {
+    var keep = !!(opts && opts.keepAudio);
     S.streamMode = false;
     S.manualPause = false;
     S.interrupted = false;
     S.endWatchKey = ''; S.endWatchCt = -1; S.endWatchAt = 0;
-    if (S.audio) {
-      try { S.audio.pause(); } catch (e) {}
+    if (S.audio && !keep) {
+      // На естественном конце трека (ended) pause() уже не нужен; лишний
+      // pause перед следующим треком в фоне может погасить аудиосессию iOS.
+      var ended = false;
+      try {
+        ended = !!S.audio.ended ||
+          (isFinite(S.audio.duration) && S.audio.duration > 0 &&
+           S.audio.currentTime >= S.audio.duration - 0.05);
+      } catch (e) {}
+      if (!ended) { try { S.audio.pause(); } catch (e) {} }
       // Не вызываем load() с пустым src: часть браузеров (в т.ч. Safari)
       // шлёт после этого событие error, и оно ломает следующую загрузку.
     }
     S.offlinePlaying = false;
-    offlineRevokeUrl();
+    // При немедленном переходе к следующему треку (keepAudio) старый
+    // blob-URL освободит startStreamAttempt после подмены src.
+    if (!keep) offlineRevokeUrl();
     S.streamState = 'idle';
     S.loadNote = '';
     if (currentTrack()) applyTrackMeta();
@@ -1161,6 +1181,11 @@
   var OFFLINE_MAX_DUR = 40 * 60;
   var offlineDbPromise = null;
   var offlineIndex = null;
+  // Blob-ы сохранённых треков в памяти: позволяют запускать локальную копию
+  // синхронно, без await перед audio.play(). В фоне iOS это критично:
+  // после окончания трека JS может заснуть на любом await до play().
+  var offlineMem = {};
+  var offlineWarmStarted = false;
   var offlineQueue = [];
   var offlineWorking = false;
   var offlineFailed = {};
@@ -1217,6 +1242,7 @@
   }
 
   function offlineDelete(id) {
+    if (id) delete offlineMem[id];
     return offlineIdb().then(function (db) {
       return new Promise(function (resolve) {
         try {
@@ -1256,6 +1282,7 @@
       var size = Number(e.size) || 0;
       if (i >= OFFLINE_MAX_TRACKS || total + size > OFFLINE_MAX_TOTAL) {
         delete idx[ids[i]];
+        delete offlineMem[ids[i]];
         offlineDelete(ids[i]);
         removed = true;
       } else {
@@ -1271,6 +1298,33 @@
       idx[id].ts = Date.now();
       offlineSaveIndex();
     }
+  }
+
+  // После запуска приложения заранее поднимаем сохранённые треки из
+  // IndexedDB в память. Тогда переключение на них (в т.ч. из фона) идёт
+  // синхронно, без ожидания базы перед audio.play().
+  function offlineWarmMem() {
+    if (offlineWarmStarted) return;
+    offlineWarmStarted = true;
+    offlineIdb().then(function (db) {
+      return new Promise(function (resolve) {
+        try {
+          var tx = db.transaction(OFFLINE_STORE, 'readonly');
+          var req = tx.objectStore(OFFLINE_STORE).getAll();
+          req.onsuccess = function () { resolve(req.result || []); };
+          req.onerror = function () { resolve([]); };
+        } catch (e) { resolve([]); }
+      });
+    }).then(function (recs) {
+      var idx = offlineLoadIndex();
+      (recs || []).forEach(function (rec) {
+        if (rec && rec.id && idx[rec.id] && rec.blob && rec.blob.size >= 2048) {
+          offlineMem[rec.id] = rec.blob;
+        }
+      });
+    }).catch(function () {
+      offlineWarmStarted = false;
+    });
   }
 
   function offlineRevokeUrl() {
@@ -1342,6 +1396,7 @@
           thumbnail: track.youtube.thumbnail || ''
         };
         await offlinePut(rec);
+        offlineMem[id] = rec.blob;
         var idx = offlineLoadIndex();
         idx[id] = {
           id: id, size: rec.size, ts: rec.ts, title: rec.title,
@@ -1363,6 +1418,9 @@
 
   function offlinePump() {
     if (offlineWorking || !offlineQueue.length) return;
+    // В фоне не качаем тяжёлые треки: это конкурирует с потоком и может
+    // мешать фоновому воспроизведению на iOS. Догрузим, когда откроют экран.
+    if (document.visibilityState === 'hidden') return;
     var item = offlineQueue.shift();
     offlineWorking = true;
     offlineDownload(item).then(function (ok) {
@@ -1400,9 +1458,52 @@
     }
   }
 
-  // Пробует запустить трек из сохранённого файла.
-  // true — заиграл, false — кэша нет/не подошёл (нужен поток), null — устарело.
-  async function startCachedPlayback(track, token) {
+  // Запускает локальную копию из памяти. Возвращает промис (true — заиграл,
+  // false — не подошёл, null — устарело) или null, если копии в памяти нет.
+  // Важно: startStreamAttempt (и a.play()) вызывается синхронно, без await.
+  function startCachedPlaybackFromMem(track, token) {
+    var id = track && track.youtube && track.youtube.id;
+    var blob = id ? offlineMem[id] : null;
+    if (!blob || blob.size < 2048) return null;
+    return startCachedBlob(track, token, blob);
+  }
+
+  function startCachedBlob(track, token, blob) {
+    var a = ensureAudioElement();
+    if (!S.bgMode) attachAudioNode();
+    stopSource();
+    S.streamMode = true;
+    S.offlinePlaying = true;
+    offlineRevokeUrl();
+    var blobUrl = '';
+    try { blobUrl = URL.createObjectURL(blob); } catch (e) { S.offlinePlaying = false; return Promise.resolve(false); }
+    S.offlineUrl = blobUrl;
+    a.dataset.playKey = String(token);
+    offlineTouch(track.youtube.id);
+    return startStreamAttempt(a, blobUrl, track, token, false, 6000).then(function (res) {
+      if (token !== S.loadSeq || currentTrack() !== track || res.status === 'stale') return null;
+      if (res.status === 'playing') {
+        updateUI();
+        offlineScheduleForTrack(track, '');
+        return true;
+      }
+      // Локальная копия не заиграла — убираем её и пробуем сеть.
+      try { a.pause(); } catch (e) {}
+      offlineRevokeUrl();
+      S.offlinePlaying = false;
+      if (res.status === 'error') {
+        offlineDelete(track.youtube.id);
+        var idx1 = offlineLoadIndex();
+        if (idx1[track.youtube.id]) { delete idx1[track.youtube.id]; offlineSaveIndex(); }
+      }
+      return false;
+    });
+  }
+
+  // Офлайн-фолбэк: памяти ещё нет (например, приложение только что открыли
+  // без сети) — читаем копию из IndexedDB. В обычном онлайн-режиме этот путь
+  // не используется, чтобы не делать await перед audio.play().
+  async function startCachedPlaybackAsync(track, token) {
     var rec = null;
     try { rec = await offlineGet(track.youtube.id); } catch (e) {}
     if (token !== S.loadSeq || currentTrack() !== track) return null;
@@ -1414,34 +1515,12 @@
       }
       return false;
     }
-    var a = ensureAudioElement();
-    if (!S.bgMode) attachAudioNode();
-    stopSource();
-    S.streamMode = true;
-    S.offlinePlaying = true;
-    offlineRevokeUrl();
-    var blobUrl = '';
-    try { blobUrl = URL.createObjectURL(rec.blob); } catch (e) { S.offlinePlaying = false; return false; }
-    S.offlineUrl = blobUrl;
-    a.dataset.playKey = String(token);
-    offlineTouch(track.youtube.id);
-    var res = await startStreamAttempt(a, blobUrl, track, token, false, 6000);
-    if (token !== S.loadSeq || currentTrack() !== track || res.status === 'stale') return null;
-    if (res.status === 'playing') {
-      updateUI();
-      offlineScheduleForTrack(track, '');
-      return true;
-    }
-    // Локальная копия не заиграла — убираем её и пробуем сеть.
-    try { a.pause(); } catch (e) {}
-    offlineRevokeUrl();
-    S.offlinePlaying = false;
-    if (res.status === 'error') {
-      offlineDelete(track.youtube.id);
-      var idx1 = offlineLoadIndex();
-      if (idx1[track.youtube.id]) { delete idx1[track.youtube.id]; offlineSaveIndex(); }
-    }
-    return false;
+    offlineMem[track.youtube.id] = rec.blob;
+    return await startCachedBlob(track, token, rec.blob);
+  }
+
+  function isPageHidden() {
+    try { return document.visibilityState === 'hidden'; } catch (e) { return false; }
   }
 
   var STREAM_START_TIMEOUT = 4500;
@@ -1449,6 +1528,13 @@
   var STREAM_RESUME_TIMEOUT = 3000;
   var STREAM_TOTAL_BUDGET = 14000;
   var PLAY_GUARD_MS = 28000;
+  // В фоне/на экране блокировки iOS даёт сети и таймерам меньше ресурсов:
+  // не рубим первое зеркало через 4.5 с, иначе трек переключится, а звук
+  // так и не начнётся до открытия приложения.
+  var STREAM_START_TIMEOUT_BG = 15000;
+  var STREAM_LOCAL_TIMEOUT_BG = 18000;
+  var STREAM_TOTAL_BUDGET_BG = 45000;
+  var PLAY_GUARD_MS_BG = 75000;
 
   // Одна попытка запуска потока. Возвращает промис, который всегда
   // разрешается статусом: playing | error | timeout | blocked | stale.
@@ -1464,6 +1550,12 @@
       // Присвоение src само запускает загрузку. Вызов load() сразу после
       // него прерывает play() (AbortError) — поэтому его здесь нет.
       a.src = url;
+      // Старый blob-URL от предыдущего офлайн-трека теперь можно освободить
+      // (новый src уже подставлен).
+      if (S.offlineUrl && S.offlineUrl !== url) {
+        try { URL.revokeObjectURL(S.offlineUrl); } catch (e) {}
+        S.offlineUrl = '';
+      }
     }
     setStreamRate(sourceRate());
     a.volume = S.bgMode ? S.volume : 1;
@@ -1473,10 +1565,13 @@
 
     var done = false, resolveFn;
     var promise = new Promise(function (resolve) { resolveFn = resolve; });
-    var limit = resume ? STREAM_RESUME_TIMEOUT
-      : (timeoutMs || (S.cloud ? STREAM_START_TIMEOUT : STREAM_LOCAL_TIMEOUT));
+    var hidden = isPageHidden();
+    var limit = resume ? (hidden ? 10000 : STREAM_RESUME_TIMEOUT)
+      : (timeoutMs || (S.cloud
+        ? (hidden ? STREAM_START_TIMEOUT_BG : STREAM_START_TIMEOUT)
+        : (hidden ? STREAM_LOCAL_TIMEOUT_BG : STREAM_LOCAL_TIMEOUT)));
     var timer = null;
-    var extraLeft = !resume && S.cloud ? 2 : 0;
+    var extraLeft = !resume && (S.cloud || hidden) ? (hidden ? 3 : 2) : 0;
     function armTimer(ms) {
       clearTimeout(timer);
       timer = setTimeout(function () {
@@ -1492,9 +1587,10 @@
         // Медленная мобильная сеть: поток уже реально грузится (есть
         // метаданные/буфер), не обрываем его на полпути к другим зеркалам —
         // даём ещё немного времени, но не бесконечно.
-        if (extraLeft > 0 && !a.paused && !a.error && (rs >= 2 || ahead > 0.2)) {
+        if (extraLeft > 0 && !a.paused && !a.error &&
+            (rs >= 2 || ahead > 0.2 || (isPageHidden() && (rs >= 1 || a.networkState === 2)))) {
           extraLeft--;
-          armTimer(3500);
+          armTimer(isPageHidden() ? 7000 : 3500);
           return;
         }
         finish('timeout');
@@ -1560,10 +1656,24 @@
     S.streamMode = true;
     // Сначала проверяем офлайн-кэш: если трек уже сохранён на устройстве,
     // играем локальный файл (мгновенный старт и работает без интернета).
-    var cached = await startCachedPlayback(track, token);
-    if (cached === true) return;
-    if (cached === null) return;
-    S.offlinePlaying = false;
+    // Копию из памяти запускаем синхронно — БЕЗ await до audio.play():
+    // в фоне iOS после окончания трека JS может заснуть на await, и тогда
+    // новый трек «переключился», но не заиграл до открытия приложения.
+    var cachedMem = startCachedPlaybackFromMem(track, token);
+    if (cachedMem) {
+      var cached = await cachedMem;
+      if (cached === true) return;
+      if (cached === null) return;
+      S.offlinePlaying = false;
+    }
+    if (navigator.onLine === false) {
+      // Сети нет, а в памяти копии ещё нет (приложение только что открыли) —
+      // можно подождать чтение из IndexedDB.
+      var cachedOff = await startCachedPlaybackAsync(track, token);
+      if (cachedOff === true) return;
+      if (cachedOff === null) return;
+      S.offlinePlaying = false;
+    }
     if (navigator.onLine === false) {
       var offErr = new Error('offline');
       offErr.code = 'offline';
@@ -1573,7 +1683,7 @@
     // именно текущий поток, а не запоздавшее событие прошлого трека.
     a.dataset.playKey = String(token);
     var attemptTimeout = opts && opts.timeout;
-    var budget = (opts && opts.budget) || STREAM_TOTAL_BUDGET;
+    var budget = (opts && opts.budget) || (isPageHidden() ? STREAM_TOTAL_BUDGET_BG : STREAM_TOTAL_BUDGET);
 
     var urls = S.cloud
       ? cloudStreamCandidates(track.youtube.id, track.youtube.region)
@@ -1654,7 +1764,9 @@
         return;
       }
       if (res.status === 'blocked') {
-        a.dataset.failedUrl = url;
+        // Зеркало тут ни при чём (iOS не дал запустить звук в фоне) —
+        // не помечаем его битым, чтобы после возврата в приложение
+        // сразу повторить тот же адрес.
         var be = new Error('autoplay blocked'); be.code = 'blocked'; throw be;
       }
 
@@ -1831,6 +1943,7 @@
 
     // Новый запуск отменяет предыдущий (например, если пользователь выбрал
     // другой трек, пока предыдущий ещё грузился): старый токен устареет.
+    S.wantPlay = true;
     S.starting = true;
     var token = ++S.loadSeq;
     S.manualPause = false;
@@ -1853,9 +1966,12 @@
       S.streamMode = false;
       S.streamState = 'error';
       S.loadNote = '';
+      // Если приложение было свёрнуто/заблокировано, не хороним запуск:
+      // повторим автоматически, когда экран снова откроют.
+      S.wantPlay = isPageHidden();
       showError('Долго не удаётся загрузить трек. Проверьте интернет и нажмите ▶, чтобы повторить.');
       updateUI();
-    }, PLAY_GUARD_MS);
+    }, isPageHidden() ? PLAY_GUARD_MS_BG : PLAY_GUARD_MS);
     try {
       if (ctx) {
         await ctx.resume().catch(function () {});
@@ -1948,17 +2064,33 @@
     } catch (err) {
       if (token === S.loadSeq) {
         S.playing = false;
-        S.streamState = 'error';
         S.loadNote = '';
         var code = String((err && err.code) || (err && err.message) || err);
-        if (code === 'blocked' || /autoplay/i.test(code)) {
-          showError('Не удалось запустить звук. Нажмите ▶ ещё раз.');
-        } else if (/blocked|unavailable|недоступ|заблок|blocked it/i.test(code)) {
-          showError('Ролик недоступен. Попробуйте другой результат или включите VPN.');
-        } else if (code === 'offline' || navigator.onLine === false) {
-          showError('Нет интернета. Этот трек не сохранён на устройстве — доступны треки из кэша (отмечены «в кэше» в истории).');
+        var blocked = code === 'blocked' || /autoplay/i.test(code);
+        if (blocked && isPageHidden()) {
+          // iOS не разрешил запуск в фоне (заблокированный экран). Это не
+          // ошибка трека: держим паузу и синхронно пробуем снова, как только
+          // приложение снова станет видимым.
+          S.streamState = 'paused';
+          S.wantPlay = true;
+          applyTrackMeta();
+          updateUI();
+          updateMediaSession();
         } else {
-          showError('Не удалось загрузить трек. Проверьте интернет и нажмите ▶, чтобы повторить.');
+          // Если старый поток не успел замениться новым (например, офлайн
+          // без кэша), не оставляем его играть под чужой строкой плеера.
+          if (S.audio && !S.audio.paused) { try { S.audio.pause(); } catch (e) {} }
+          S.streamState = 'error';
+          S.wantPlay = isPageHidden();
+          if (blocked) {
+            showError('Не удалось запустить звук. Нажмите ▶ ещё раз.');
+          } else if (/blocked|unavailable|недоступ|заблок|blocked it/i.test(code)) {
+            showError('Ролик недоступен. Попробуйте другой результат или включите VPN.');
+          } else if (code === 'offline' || navigator.onLine === false) {
+            showError('Нет интернета. Этот трек не сохранён на устройстве — доступны сохранённые треки из истории.');
+          } else {
+            showError('Не удалось загрузить трек. Проверьте интернет и нажмите ▶, чтобы повторить.');
+          }
         }
       }
     } finally {
@@ -1970,7 +2102,30 @@
     }
   }
 
+  // Страховка для фона: если запуск трека не удался, пока экран был
+  // заблокирован/приложение свёрнуто (iOS не дал play() или не хватило
+  // времени), при возврате в приложение продолжаем с того же трека.
+  function resumeWantedPlayback() {
+    if (!S.wantPlay || S.manualPause || isInterrupted()) return;
+    if (S.playing || S.starting) return;
+    if (!currentTrack()) return;
+    // Звук уже реально идёт, просто событие playing потерялось — не
+    // перезапускаем трек, а синхронизируем состояние интерфейса.
+    if (S.streamMode && S.audio && !S.audio.paused && !S.audio.ended) {
+      S.playing = true;
+      S.streamState = 'playing';
+      S.loadNote = '';
+      setStreamRate(sourceRate());
+      applyTrackMeta();
+      updateUI();
+      updateMediaSession();
+      return;
+    }
+    play();
+  }
+
   function pause() {
+    S.wantPlay = false;
     if (S.streamMode && S.audio) {
       S.offset = S.audio.currentTime || 0;
       S.manualPause = true;
@@ -2010,6 +2165,7 @@
   }
 
   function stop() {
+    S.wantPlay = false;
     stopYouTube();
     S.ytMode = false;
     stopStream();
@@ -2020,17 +2176,23 @@
   }
 
   function finishTrack() {
-    stopYouTube();
-    S.ytMode = false;
-    stopStream();
-    stopAll();
+    // Следующий трек по очереди: selectTrack сам остановит текущий и
+    // синхронно запустит новый. Никаких лишних stopStream/pause до этого —
+    // на iOS в фоне пауза между треками может оборвать аудиосессию.
     if (S.index >= 0 && S.index < S.tracks.length - 1) {
       selectTrack(S.index + 1, true);
-    } else if (S.jam.active) {
+      return;
+    }
+    stopYouTube();
+    S.ytMode = false;
+    stopStream({ keepAudio: true });
+    stopAll();
+    if (S.jam.active) {
       jamContinue();
     } else {
       // Очередь закончилась (или джем выключен): останавливаемся, но ▶
       // должен заново запустить этот трек с начала, а не упираться в конец.
+      S.wantPlay = false;
       S.offset = 0;
       if (S.audio) {
         try { S.audio.currentTime = 0; } catch (e) {}
@@ -2088,9 +2250,12 @@
   }
 
   function selectTrack(i, autoplay) {
+    // В фоновом режиме при автопереходе/переключении не ставим старый поток
+    // на паузу: новый src подменится и play() вызовется в том же тике.
+    var keepAudio = !!(autoplay && S.bgMode && S.audio && S.streamMode);
     stopYouTube();
     S.ytMode = false;
-    stopStream();
+    stopStream({ keepAudio: keepAudio });
     stopAll();
     if (!S.tracks.length) { S.index = -1; renderTrackInfo(); renderQueue(); renderHistory(); updateUI(); return; }
     S.index = (i + S.tracks.length) % S.tracks.length;
@@ -2762,7 +2927,6 @@
       if (h.durationSec) parts.push(fmtTime(h.durationSec));
       var ago = fmtAgo(h.playedAt);
       if (ago) parts.push(ago);
-      if (offlineIndexHas(h.id)) parts.push('в кэше');
       meta.textContent = parts.join(' · ');
       text.appendChild(title);
       text.appendChild(meta);
@@ -4136,8 +4300,13 @@
     // (актуально для EQ-режима; в фоновом режиме Web Audio не используется).
     initAudioSession();
     if (S.ctx && S.ctx.state !== 'running') S.ctx.resume().catch(function () {});
+    offlineWarmMem();
+    resumeWantedPlayback();
     updateUI();
     updateMediaSession();
+    // Отложенные офлайн-загрузки (в фоне мы их не запускали) — после того,
+    // как звук уже пошёл.
+    setTimeout(offlinePump, 800);
   });
 
   if (els.helpBtn && els.helpBox) {
@@ -4177,6 +4346,9 @@
 
       function reloadNow() {
         if (isBusy()) { pendingUpdate = true; return; }
+        // Никогда не перезагружаем страницу в фоне/на экране блокировки:
+        // иначе плеер и очередь внезапно исчезают, а музыка обрывается.
+        if (isPageHidden()) { pendingUpdate = true; return; }
         // Защита от зацикливания: не чаще одного принудительного обновления
         // за 30 секунд (вдруг сеть отдала старый index.html).
         var last = 0;
@@ -4249,7 +4421,7 @@
 
   loadSettings();
   loadHostHealth();
-  if (location.hash === '#debug') window.__S = S;
+  if (location.hash === '#debug') { window.__S = S; window.__offlineMem = offlineMem; }
   document.body.classList.toggle('ios', IS_IOS);
   loadHistory();
   buildBands();
@@ -4263,6 +4435,7 @@
   setupMediaSession();
   applyBgMode();
   initAudioSession();
+  setTimeout(offlineWarmMem, 600);
   setInterval(updateUI, 120);
   // Сторож конца трека: страховка от пропущенного ended/ENDED на медленной
   // скорости и в фоновых браузерах, чтобы всегда включался следующий трек.
