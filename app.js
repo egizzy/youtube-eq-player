@@ -24,7 +24,7 @@
   var HOST_KEY = 'pwa-eq-player-hosts';
   var HISTORY_MAX = 100;
   // Номер сборки этой версии app.js (должен совпадать с CACHE в sw.js).
-  var APP_BUILD = 41;
+  var APP_BUILD = 42;
 
   // iPhone/iPad: Web Audio приостанавливается, когда экран блокируется,
   // поэтому по умолчанию играем обычным <audio> (фон работает, EQ — нет).
@@ -4257,7 +4257,7 @@
 
   function renderControlValues() {
     if (els.speedNumber) els.speedNumber.value = S.speed.toFixed(2);
-    if (els.speedVal) els.speedVal.textContent = String(Number(S.speed.toFixed(2))) + '×';
+    if (els.speedVal) els.speedVal.textContent = S.speed.toFixed(2) + '×';
     if (els.volumeVal) els.volumeVal.textContent = Math.round(S.volume * 100) + '%';
     S.bandVals.forEach(function (v, i) { v.textContent = fmtDb(S.eq[i] || 0); });
     Array.prototype.forEach.call(document.querySelectorAll('[data-speed]'), function (btn) {
@@ -4555,6 +4555,12 @@
     S.speed = clamp(Number(els.speed.value), 0.25, 3);
     renderControlValues(); reanchor(); updateUI(); saveSettings();
   });
+  if (els.speedVal) {
+    els.speedVal.addEventListener('click', function () {
+      S.speed = 1;
+      syncControls(); reanchor(); updateUI(); saveSettings();
+    });
+  }
   if (els.speedNumber) {
     els.speedNumber.addEventListener('change', function () {
       if (S.restoring) return;
