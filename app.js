@@ -24,7 +24,7 @@
   var HOST_KEY = 'pwa-eq-player-hosts';
   var HISTORY_MAX = 100;
   // Номер сборки этой версии app.js (должен совпадать с CACHE в sw.js).
-  var APP_BUILD = 38;
+  var APP_BUILD = 39;
 
   // iPhone/iPad: Web Audio приостанавливается, когда экран блокируется,
   // поэтому по умолчанию играем обычным <audio> (фон работает, EQ — нет).
@@ -83,6 +83,9 @@
     // фоновых сбоев iOS, когда приложение снова становится видимым).
     wantPlay: false,
     cloud: false, cloudInst: '', cloudSearchInst: '',
+    // Последний удачный источник облачного поиска: 'invidious|https://…' или
+    // 'piped|https://…'. Его пробуем первым, остальные — запасные.
+    cloudSearchSrc: '', searchSeq: 0,
     // Скачанные в этой сессии треки и текущая загрузка в файл.
     saved: {},
     dl: { seq: 0, id: '', title: '', name: '', loaded: 0, total: 0, ctrl: null, stage: '', lastPaint: 0, lastPct: -2 }
@@ -115,9 +118,26 @@
   // Компьютер при этом не нужен: достаточно HTTPS-ссылки приложения.
 
   var CLOUD_PRIMARY = 'https://yt.chocolatemoo53.com';
+  // Запасные источники поиска, кроме основного Invidious-зеркала:
+  //  - Piped API: независимый от Invidious проект на других серверах, поэтому
+  //    выручает, когда зеркала Invidious недоступны или заблокированы;
+  //  - другие публичные Invidious-инстансы с CORS (плюс список, который
+  //    подтягивается с api.invidious.io).
+  // Поиск — «гонка»: кто первым ответил, тот и отдаёт результаты.
+  var CLOUD_PIPED = [
+    'https://api.piped.private.coffee',
+    'https://pipedapi.ducks.party'
+  ];
+  var CLOUD_INVIDIOUS_KNOWN = [
+    'https://invidious.ducks.party'
+  ];
+  // Максимум, сколько ждём поиск целиком (мс), чтобы «Ищу…» не висело вечно.
+  var SEARCH_DEADLINE = 12000;
+  var SEARCH_SRC_KEY = 'pwa-eq-search-src';
   var backendPromise = null;
   var cloudExtras = [];
   var cloudExtrasPromise = null;
+  try { S.cloudSearchSrc = localStorage.getItem(SEARCH_SRC_KEY) || ''; } catch (e) {}
 
   function fetchJson(url, timeoutMs) {
     return new Promise(function (resolve, reject) {
@@ -179,7 +199,12 @@
       });
       cloudExtras = out.slice(0, 8);
       return cloudExtras;
-    }).catch(function () { return []; });
+    }).catch(function () { return []; }).then(function (list) {
+      // Пустой список (сеть/блокировка) не запоминаем: в следующий раз
+      // попробуем получить зеркала заново.
+      if (!list || !list.length) cloudExtrasPromise = null;
+      return list || [];
+    });
     return cloudExtrasPromise;
   }
 
@@ -190,16 +215,21 @@
   // Гонка запросов к зеркалам: первый запрос уходит сразу, остальные —
   // через hedge мс или мгновенно после ошибки предыдущего. Побеждает первый
   // успешный ответ; так поиск не ждёт по 9 секунд каждое мёртвое зеркало.
+  // opts.total — общий дедлайн на всю гонку: даже если все запросы зависли,
+  // промис завершится null и приложение покажет ошибку, а не «Ищу…» навечно.
   function raceJson(candidates, opts) {
     return new Promise(function (resolve) {
-      var queue = candidates.slice();
-      var active = 0, done = false, hedgeTimer = null;
-      function stop() {
+      var queue = (candidates || []).slice();
+      var active = 0, done = false, hedgeTimer = null, deadlineTimer = null;
+      function finish(v) {
+        if (done) return;
         done = true;
         if (hedgeTimer) { clearTimeout(hedgeTimer); hedgeTimer = null; }
+        if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = null; }
+        resolve(v);
       }
       function schedule() {
-        if (done || !queue.length) return;
+        if (done || !queue.length || hedgeTimer) return;
         hedgeTimer = setTimeout(function () {
           hedgeTimer = null;
           launch();
@@ -207,26 +237,28 @@
         }, opts.hedge);
       }
       function maybeEmpty() {
-        if (done) return;
-        if (!queue.length && active === 0) { stop(); resolve(null); }
+        if (!done && !queue.length && active === 0) finish(null);
       }
       function launch() {
         if (done || !queue.length) return;
         var c = queue.shift();
         active++;
         fetchJson(c.url, opts.timeout).then(function (j) {
-          active--;
           if (done) return;
-          if (j && opts.accept(j)) { stop(); resolve({ inst: c.inst, data: j }); return; }
+          active--;
+          // Проверка после done: запоздавший ответ не должен ничего запускать.
+          if (j && opts.accept(j, c)) { finish({ inst: c.inst, kind: c.kind, data: j }); return; }
           launch();
           maybeEmpty();
         }, function () {
-          active--;
           if (done) return;
+          active--;
           launch();
           maybeEmpty();
         });
       }
+      if (!queue.length) { finish(null); return; }
+      if (opts.total) deadlineTimer = setTimeout(function () { finish(null); }, opts.total);
       launch();
       schedule();
     });
@@ -290,99 +322,217 @@
     };
   }
 
+  // Список источников облачного поиска в порядке приоритета: сначала тот,
+  // что ответил в прошлый раз, потом основное зеркало, Piped, известные
+  // Invidious-инстансы и зеркала из динамического списка.
+  function cloudSearchSources() {
+    var list = [], seen = {};
+    function add(kind, base) {
+      base = String(base || '').replace(/\/+$/, '');
+      if (!/^https:\/\//i.test(base)) return;
+      var key = kind + '|' + base;
+      if (seen[key]) return;
+      seen[key] = 1;
+      list.push({ kind: kind, base: base });
+    }
+    var pref = S.cloudSearchSrc;
+    if (pref && pref.indexOf('|') > 0) {
+      var parts = pref.split('|');
+      add(parts[0], parts.slice(1).join('|'));
+    }
+    add('invidious', CLOUD_PRIMARY);
+    CLOUD_PIPED.forEach(function (b) { add('piped', b); });
+    CLOUD_INVIDIOUS_KNOWN.forEach(function (b) { add('invidious', b); });
+    cloudExtras.forEach(function (b) { add('invidious', b); });
+    return list;
+  }
+
+  function isCompanionInstance(inst) {
+    return /^https:\/\/yt(?:-comp\d+)?\.chocolatemoo53\.com$/i.test(String(inst || ''));
+  }
+
+  // Удачный источник запоминаем: следующие поиски идут к нему первыми.
+  function rememberSearchSource(res) {
+    if (!res || !res.kind || !res.inst) return;
+    S.cloudSearchSrc = res.kind + '|' + res.inst;
+    try { localStorage.setItem(SEARCH_SRC_KEY, S.cloudSearchSrc); } catch (e) {}
+    if (res.kind === 'invidious') {
+      S.cloudSearchInst = res.inst;
+      // Companion-хосты для аудио есть только у зеркал chocolatemoo53 —
+      // только их и имеет смысл запоминать как «точку входа» для потока.
+      if (isCompanionInstance(res.inst)) S.cloudInst = res.inst;
+    }
+  }
+
+  function cloudSearchAccept(j, c) {
+    if (c && c.kind === 'piped') {
+      return !!(j && Array.isArray(j.items) && j.items.some(function (v) {
+        return v && /[?&]v=[A-Za-z0-9_-]{11}/.test(String(v.url || ''));
+      }));
+    }
+    return Array.isArray(j) && j.some(function (v) { return v && v.videoId; });
+  }
+
+  // Приводим ответ любого источника (Invidious / Piped) к общему виду.
+  function cloudSearchResult(res, limit) {
+    var items = [], seen = {};
+    if (res.kind === 'piped') {
+      ((res.data && res.data.items) || []).forEach(function (v) {
+        if (!v) return;
+        var m = /[?&]v=([A-Za-z0-9_-]{11})/.exec(String(v.url || ''));
+        if (!m || seen[m[1]]) return;
+        seen[m[1]] = 1;
+        items.push({
+          id: m[1],
+          title: v.title || '',
+          channel: v.uploaderName || v.uploader || '',
+          durationSec: Math.max(0, Number(v.duration) || 0),
+          views: Number(v.views) || 0,
+          thumbnail: 'https://i.ytimg.com/vi/' + m[1] + '/mqdefault.jpg',
+          url: 'https://www.youtube.com/watch?v=' + m[1],
+          // Звук берём через знакомые companion-хосты, а не через Piped.
+          region: CLOUD_PRIMARY
+        });
+      });
+    } else {
+      (Array.isArray(res.data) ? res.data : []).forEach(function (v) {
+        if (!v || !v.videoId || seen[v.videoId]) return;
+        seen[v.videoId] = 1;
+        items.push(cloudItem(v, res.inst));
+      });
+    }
+    items = items.slice(0, limit);
+    if (!items.length) return null;
+    rememberSearchSource(res);
+    return {
+      items: items,
+      total: items.length,
+      engine: res.kind === 'piped' ? 'облако · Piped' : 'облако · Invidious'
+    };
+  }
+
+  // Метаданные ролика без Invidious: YouTube oEmbed / noembed (оба с CORS).
+  async function cloudOEmbed(id) {
+    var watch = 'https://www.youtube.com/watch?v=' + id;
+    var res = await raceJson([
+      { url: 'https://www.youtube.com/oembed?format=json&url=' + encodeURIComponent(watch), inst: 'oembed' },
+      { url: 'https://noembed.com/embed?url=' + encodeURIComponent(watch), inst: 'noembed' }
+    ], {
+      timeout: 4000, hedge: 900, total: 5000,
+      accept: function (j) { return !!(j && j.title); }
+    });
+    var d = res && res.data;
+    if (!d || !d.title) return null;
+    return { title: d.title, channel: d.author_name || '' };
+  }
+
   async function cloudVideoInfo(id) {
     function build(inst) {
       return {
         url: inst + '/api/v1/videos/' + encodeURIComponent(id),
-        inst: inst
+        inst: inst,
+        kind: 'invidious'
       };
     }
-    var order = [];
-    if (S.cloudSearchInst) order.push(S.cloudSearchInst);
-    cloudCandidates().forEach(function (inst) {
-      if (order.indexOf(inst) < 0) order.push(inst);
-    });
+    function accept(d) { return d && !d.error && (d.title || d.lengthSeconds); }
+    function invidiousOrder(except) {
+      var order = [];
+      cloudSearchSources().forEach(function (s) {
+        if (s.kind !== 'invidious') return;
+        if (order.indexOf(s.base) >= 0) return;
+        if (except && except.indexOf(s.base) >= 0) return;
+        order.push(s.base);
+      });
+      return order;
+    }
+    var order = invidiousOrder(null);
     var res = await raceJson(order.map(build), {
-      timeout: 6500,
-      hedge: 1500,
-      accept: function (d) { return d && !d.error && (d.title || d.lengthSeconds); }
+      timeout: 5000, hedge: 1100, total: 7000, accept: accept
     });
     if (!res && !cloudExtras.length) {
-      await loadCloudExtras();
-      var more = cloudCandidates().filter(function (inst) { return order.indexOf(inst) < 0; });
+      await Promise.race([loadCloudExtras(), delay(1500)]);
+      var more = invidiousOrder(order);
       if (more.length) {
         res = await raceJson(more.map(build), {
-          timeout: 6000, hedge: 1500,
-          accept: function (d) { return d && !d.error && (d.title || d.lengthSeconds); }
+          timeout: 4500, hedge: 1000, total: 5000, accept: accept
         });
       }
     }
     var d = res && res.data;
-    if (!d) return null;
+    if (d) {
+      return {
+        id: id,
+        title: d.title || '',
+        channel: d.author || '',
+        durationSec: Number(d.lengthSeconds) || 0,
+        views: Number(d.viewCount) || 0,
+        thumbnail: 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg',
+        url: 'https://www.youtube.com/watch?v=' + id,
+        region: res.inst
+      };
+    }
+    // Зеркала не ответили — хотя бы название и исполнитель через oEmbed.
+    var meta = await cloudOEmbed(id);
+    if (!meta) return null;
     return {
       id: id,
-      title: d.title || '',
-      channel: d.author || '',
-      durationSec: Number(d.lengthSeconds) || 0,
-      views: Number(d.viewCount) || 0,
+      title: meta.title,
+      channel: meta.channel,
+      durationSec: 0,
+      views: 0,
       thumbnail: 'https://i.ytimg.com/vi/' + id + '/hqdefault.jpg',
       url: 'https://www.youtube.com/watch?v=' + id,
-      region: res.inst
+      region: CLOUD_PRIMARY
     };
   }
 
   async function cloudSearch(query, limit, opts) {
     limit = Math.min(50, Math.max(1, limit || 30));
     opts = opts || {};
-    var reqTimeout = opts.timeout || 7000;
-    var hedgeMs = opts.hedge || 1500;
+    var reqTimeout = opts.timeout || 5500;
+    var hedgeMs = opts.hedge || 1200;
+    var startedAt = Date.now();
+    var hardEnd = startedAt + (opts.total || SEARCH_DEADLINE);
     var directId = extractVideoIdClient(query);
     if (directId) {
       var info = await cloudVideoInfo(directId);
       return { items: info ? [info] : [], total: info ? 1 : 0, engine: 'облако · Invidious' };
     }
 
-    function accept(j) {
-      return Array.isArray(j) && j.some(function (v) { return v && v.videoId; });
-    }
-    function build(inst) {
-      var params = new URLSearchParams({ q: query, type: 'video' });
-      return { url: inst + '/api/v1/search?' + params.toString(), inst: inst };
-    }
-    function order(preferred) {
-      var list = preferred.slice();
-      cloudCandidates().forEach(function (inst) {
-        if (list.indexOf(inst) < 0) list.push(inst);
-      });
-      return list;
-    }
-    function result(res) {
-      var items = res.data.filter(function (v) { return v && v.videoId; })
-        .slice(0, limit)
-        .map(function (v) { return cloudItem(v, res.inst); });
-      if (!items.length) return null;
-      // Удачное зеркало запоминаем: следующие поиски идут к нему первыми.
-      S.cloudSearchInst = res.inst;
-      S.cloudInst = res.inst;
-      return { items: items, total: items.length, engine: 'облако · Invidious' };
+    function build(src) {
+      if (src.kind === 'piped') {
+        var pp = new URLSearchParams({ q: query, filter: 'videos' });
+        return { url: src.base + '/search?' + pp.toString(), inst: src.base, kind: 'piped' };
+      }
+      var ip = new URLSearchParams({ q: query, type: 'video' });
+      return { url: src.base + '/api/v1/search?' + ip.toString(), inst: src.base, kind: 'invidious' };
     }
 
-    var preferred = [];
-    if (S.cloudSearchInst) preferred.push(S.cloudSearchInst);
-    var res = await raceJson(order(preferred).map(build), {
-      timeout: reqTimeout, hedge: hedgeMs, accept: accept
+    var sources = cloudSearchSources();
+    // Первый заход ограничен ~8 секундами, чтобы при мёртвых зеркалах
+    // успеть обновить их список и повторить, не выходя за общий дедлайн.
+    var firstTotal = Math.max(2500, Math.min(8000, hardEnd - startedAt));
+    var res = await raceJson(sources.map(build), {
+      timeout: reqTimeout, hedge: hedgeMs, total: firstTotal, accept: cloudSearchAccept
     });
-    var out = res ? result(res) : null;
+    var out = res ? cloudSearchResult(res, limit) : null;
     if (out) return out;
 
-    if (!cloudExtras.length && !opts.noExtras) {
-      await loadCloudExtras();
-      var rest = cloudExtras.slice();
-      if (rest.length) {
-        var res2 = await raceJson(rest.map(build), {
-          timeout: Math.min(reqTimeout, 5000), hedge: 1200, accept: accept
+    if (!opts.noExtras) {
+      // Список зеркал мог устареть или не успеть загрузиться при старте.
+      var leftBefore = hardEnd - Date.now();
+      if (leftBefore > 800) {
+        await Promise.race([loadCloudExtras(), delay(Math.min(1500, leftBefore - 500))]);
+      }
+      var tried = {};
+      sources.forEach(function (s) { tried[s.kind + '|' + s.base] = 1; });
+      var fresh = cloudSearchSources().filter(function (s) { return !tried[s.kind + '|' + s.base]; });
+      var left = hardEnd - Date.now();
+      if (fresh.length && left > 600) {
+        var res2 = await raceJson(fresh.map(build), {
+          timeout: Math.min(reqTimeout, 4500), hedge: 1000, total: left, accept: cloudSearchAccept
         });
-        out = res2 ? result(res2) : null;
+        out = res2 ? cloudSearchResult(res2, limit) : null;
         if (out) return out;
       }
     }
@@ -3019,7 +3169,7 @@
   function recItem(v, inst) {
     var id = v && (v.videoId || v.id);
     if (!id || !/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
-    var len = Number(v.lengthSeconds);
+    var len = Number(v.lengthSeconds != null ? v.lengthSeconds : v.durationSec);
     var views = Number(v.viewCount != null ? v.viewCount : v.views);
     if (!views && v.viewCountText) {
       var m = String(v.viewCountText).replace(/\s+/g, '').replace(',', '.').match(/^([\d.]+)([KMB]?)/i);
@@ -3038,10 +3188,10 @@
 
   function cloudOrder() {
     var order = [];
-    if (S.cloudSearchInst) order.push(S.cloudSearchInst);
-    cloudCandidates().forEach(function (inst) {
-      if (order.indexOf(inst) < 0) order.push(inst);
+    cloudSearchSources().forEach(function (s) {
+      if (s.kind === 'invidious' && order.indexOf(s.base) < 0) order.push(s.base);
     });
+    if (!order.length) order.push(CLOUD_PRIMARY);
     return order;
   }
 
@@ -3053,12 +3203,15 @@
     function accept(d) {
       return d && !d.error && Array.isArray(d.recommendedVideos) && d.recommendedVideos.length > 0;
     }
-    var res = await raceJson(cloudOrder().map(build), { timeout: 6500, hedge: 1400, accept: accept });
+    var order0 = cloudOrder();
+    var res = await raceJson(order0.map(build), { timeout: 4500, hedge: 1100, total: 6500, accept: accept });
     if (!res && !cloudExtras.length) {
-      await loadCloudExtras();
-      var more = cloudOrder().slice(1);
+      await Promise.race([loadCloudExtras(), delay(1500)]);
+      var tried = {};
+      order0.forEach(function (inst) { tried[inst] = 1; });
+      var more = cloudOrder().filter(function (inst) { return !tried[inst]; });
       if (more.length) {
-        res = await raceJson(more.map(build), { timeout: 5000, hedge: 1200, accept: accept });
+        res = await raceJson(more.map(build), { timeout: 4000, hedge: 900, total: 4500, accept: accept });
       }
     }
     if (!res) return [];
@@ -3628,29 +3781,42 @@
     query = String(query || '').trim();
     if (!query) return;
     showView('searchCard');
+    var seq = ++S.searchSeq;
     setStatus('Ищу…');
     els.results.innerHTML = '';
     S.results = [];
     if (els.queueAllBtn) els.queueAllBtn.classList.add('hidden');
+    // Если поиск затянулся, показываем, что приложение не зависло, а
+    // перебирает запасные зеркала.
+    var slowTimer = setTimeout(function () {
+      if (seq === S.searchSeq) setStatus('Ищу… основное зеркало не отвечает, пробую запасные');
+    }, 2500);
     try {
       await detectBackend();
+      if (seq !== S.searchSeq) return;
       if (S.cloud) {
         var cloud = await cloudSearch(query, 40);
+        if (seq !== S.searchSeq) return;
         S.results = cloud.items || [];
         renderResults();
+        if (cloud.engine && els.searchEngine) els.searchEngine.textContent = cloud.engine;
         setStatus((cloud.engine || 'облако') + ' · найдено ' + S.results.length);
         return;
       }
       var params = new URLSearchParams({ q: query, limit: '40' });
       var res = await fetchTimeout('/api/search?' + params.toString(), null, 20000);
       var data = await res.json();
+      if (seq !== S.searchSeq) return;
       if (!res.ok) throw new Error(data.error || 'Ошибка поиска');
       S.results = data.items || [];
       renderResults();
       setStatus((data.engine || 'YouTube') + ' · найдено ' + (data.total || S.results.length));
     } catch (err) {
+      if (seq !== S.searchSeq) return;
       setStatus('Ошибка поиска: ' + String((err && err.message) || err) +
         (S.cloud ? '' : '. Запустите npm start.'));
+    } finally {
+      clearTimeout(slowTimer);
     }
   }
 
