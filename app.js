@@ -24,7 +24,7 @@
   var HOST_KEY = 'pwa-eq-player-hosts';
   var HISTORY_MAX = 100;
   // Номер сборки этой версии app.js (должен совпадать с CACHE в sw.js).
-  var APP_BUILD = 40;
+  var APP_BUILD = 41;
 
   // iPhone/iPad: Web Audio приостанавливается, когда экран блокируется,
   // поэтому по умолчанию играем обычным <audio> (фон работает, EQ — нет).
@@ -2268,15 +2268,6 @@
       showError('Долго не удаётся загрузить трек. Проверьте интернет и нажмите ▶, чтобы повторить.');
       updateUI();
     }, isPageHidden() ? PLAY_GUARD_MS_BG : PLAY_GUARD_MS);
-    // Если запуск затянулся, показываем, что плеер не завис: идёт перебор
-    // зеркал. Текст исчезнет, как только пойдёт звук.
-    var slowNote = setTimeout(function () {
-      if (token !== S.loadSeq || currentTrack() !== track) return;
-      if (isPageHidden() || S.streamState !== 'loading' || S.loadNote) return;
-      S.loadNote = 'зеркало отвечает медленно, пробую запасные…';
-      applyTrackMeta();
-      updateUI();
-    }, 3500);
     try {
       if (ctx) {
         await ctx.resume().catch(function () {});
@@ -2392,6 +2383,7 @@
           } else if (/blocked|unavailable|недоступ|заблок|blocked it/i.test(code)) {
             showError('Ролик недоступен. Попробуйте другой результат или включите VPN.');
           } else if (code === 'offline' || navigator.onLine === false) {
+            if (!isPageHidden()) offlinePlayFeedback();
             showError('Нет интернета. Этот трек не сохранён на устройстве — доступны сохранённые треки из истории.');
           } else {
             showError('Не удалось загрузить трек. Проверьте интернет и нажмите ▶, чтобы повторить.');
@@ -2400,7 +2392,6 @@
       }
     } finally {
       clearTimeout(guard);
-      clearTimeout(slowNote);
       if (token === S.loadSeq) {
         S.starting = false;
         updateUI();
@@ -2456,6 +2447,24 @@
     S.offset = buffer && pos >= buffer.duration ? 0 : pos;
     updateUI();
     updateMediaSession();
+  }
+
+  // Нет интернета и трек не сохранён: нажатие на ▶ даёт отклик —
+  // вибрация (где поддерживается) и «вздрагивание» кнопки (работает и на iPhone,
+  // где navigator.vibrate недоступен).
+  function offlinePlayFeedback() {
+    try { if (navigator.vibrate) navigator.vibrate(70); } catch (e) {}
+    var btns = [els.playBtn, els.miniPlay];
+    for (var i = 0; i < btns.length; i++) {
+      var b = btns[i];
+      if (!b) continue;
+      b.classList.remove('offline-shake');
+      void b.offsetWidth;
+      b.classList.add('offline-shake');
+      (function (btn) {
+        setTimeout(function () { btn.classList.remove('offline-shake'); }, 450);
+      })(b);
+    }
   }
 
   function togglePlay() { S.playing ? pause() : play(); }
