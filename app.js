@@ -24,7 +24,7 @@
   var HOST_KEY = 'pwa-eq-player-hosts';
   var HISTORY_MAX = 100;
   // Номер сборки этой версии app.js (должен совпадать с CACHE в sw.js).
-  var APP_BUILD = 39;
+  var APP_BUILD = 40;
 
   // iPhone/iPad: Web Audio приостанавливается, когда экран блокируется,
   // поэтому по умолчанию играем обычным <audio> (фон работает, EQ — нет).
@@ -289,18 +289,13 @@
     var out = [];
     var start = 0;
     var m = /^https:\/\/yt(?:-comp(\d+))?\.chocolatemoo53\.com$/i.exec(inst);
-    if (m) {
-      start = m[1] ? (Number(m[1]) - 1) % CLOUD_COMPANIONS.length : 0;
-    } else {
-      // Трек пришёл с другого Invidious-инстанса: сначала пробуем его,
-      // а companion-хосты оставляем запасными (они отдают CORS и Range).
-      if (/^https?:\/\//i.test(inst)) out.push(inst + '/latest_version' + q);
-    }
+    // Аудио реально отдают только companion-хосты зеркал chocolatemoo53:
+    // остальные Invidious-инстансы отвечают HTML/500 на /latest_version,
+    // поэтому не тратим на них первую попытку.
+    if (m && m[1]) start = (Number(m[1]) - 1) % CLOUD_COMPANIONS.length;
     for (var i = 0; i < CLOUD_COMPANIONS.length; i++) {
       var host = CLOUD_COMPANIONS[(start + i) % CLOUD_COMPANIONS.length];
-      if (out.indexOf(host + '/companion/latest_version' + q) < 0) {
-        out.push(host + '/companion/latest_version' + q);
-      }
+      out.push(host + '/companion/latest_version' + q);
     }
     return out;
   }
@@ -1223,7 +1218,9 @@
   }
 
   function cloudHostOf(url) {
-    var m = /^(https:\/\/[^/]+)\/(?:companion\/)?latest_version/i.exec(url || '');
+    // Понимает и исходный companion-адрес, и прямой videoplayback, на
+    // который он редиректит (его отдаёт та же проверка зеркал).
+    var m = /^(https:\/\/[^/]+)\/(?:companion\/)?(?:latest_version|videoplayback)/i.exec(url || '');
     return m ? m[1].toLowerCase() : null;
   }
 
@@ -1269,33 +1266,68 @@
     saveHostHealth();
   }
 
+  // Проверка зеркала: берём только первые ~1 КБ потока и сразу обрываем
+  // загрузку. Раньше тело ответа не читалось/не отменялось, и браузер
+  // молча качал ПОЛНЫЕ треки с пяти зеркал параллельно — это забивало канал
+  // и connection pool, а сам трек так и висел на «загрузке…».
+  // Заодно запоминаем прямой URL после редиректа (videoplayback): он
+  // начинает играть почти сразу, без повторного медленного 302.
+  var PROBE_TIMEOUT = 6000;
+
   function probeHostUrl(url) {
     return new Promise(function (resolve) {
       var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
       var t0 = Date.now();
       var done = false;
-      function finish(res) { if (done) return; done = true; clearTimeout(timer); resolve(res); }
-      var timer = setTimeout(function () {
+      var guard = null;
+      function finish(res) {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (guard) { clearTimeout(guard); guard = null; }
         if (ctrl) { try { ctrl.abort(); } catch (e) {} }
-        finish(null);
-      }, 2500);
+        resolve(res);
+      }
+      var timer = setTimeout(function () { finish(null); }, PROBE_TIMEOUT);
       fetch(url, {
-        headers: { Range: 'bytes=0-127' },
+        headers: { Range: 'bytes=0-1023' },
         cache: 'no-store',
         signal: ctrl ? ctrl.signal : undefined
       }).then(function (r) {
-        if (r.status === 200 || r.status === 206) finish({ ok: true, ms: Date.now() - t0 });
-        else finish({ ok: false });
+        if (r.status !== 200 && r.status !== 206) { finish({ ok: false }); return; }
+        var ct = String(r.headers.get('content-type') || '');
+        if (/text\/html|application\/json/i.test(ct)) { finish({ ok: false }); return; }
+        var finalUrl = r.url && r.url !== url ? r.url : '';
+        function ok() { finish({ ok: true, ms: Date.now() - t0, url: finalUrl }); }
+        if (r.body && r.body.getReader) {
+          var rd = r.body.getReader();
+          guard = setTimeout(function () { finish({ ok: false }); }, 2500);
+          rd.read().then(function (c) {
+            if (c && !c.done && c.value && c.value.length) ok();
+            else finish({ ok: false });
+          }, function () { finish({ ok: false }); });
+        } else {
+          ok();
+        }
       }).catch(function () { finish({ ok: false }); });
     });
   }
 
   // Заполняет target по мере ответов: pickNextUrl видит уже готовые результаты,
-  // не дожидаясь самых медленных хостов.
-  function probeCloudHosts(urls, target) {
+  // не дожидаясь самых медленных хостов. onFirst(u, r) вызывается один раз —
+  // как только первое зеркало реально отдало байты.
+  function probeCloudHosts(urls, target, onFirst) {
     var map = target || {};
+    var firstSent = false;
     return Promise.all(urls.map(function (u) {
-      return probeHostUrl(u).then(function (r) { if (r) map[u] = r; });
+      return probeHostUrl(u).then(function (r) {
+        if (!r) return;
+        map[u] = r;
+        if (r.ok && !firstSent) {
+          firstSent = true;
+          if (onFirst) { try { onFirst(u, r); } catch (e) {} }
+        }
+      });
     })).then(function () { return map; });
   }
 
@@ -1629,6 +1661,7 @@
     try { blobUrl = URL.createObjectURL(blob); } catch (e) { S.offlinePlaying = false; return Promise.resolve(false); }
     S.offlineUrl = blobUrl;
     a.dataset.playKey = String(token);
+    a.dataset.srcOrigin = '';
     offlineTouch(track.youtube.id);
     return startStreamAttempt(a, blobUrl, track, token, false, 6000).then(function (res) {
       if (token !== S.loadSeq || currentTrack() !== track || res.status === 'stale') return null;
@@ -1673,11 +1706,15 @@
     try { return document.visibilityState === 'hidden'; } catch (e) { return false; }
   }
 
-  var STREAM_START_TIMEOUT = 4500;
+  // Companion-зеркала на холодную отвечают 2–8 с (302 на видеопоток), поэтому
+  // 4.5 с не хватало: первая попытка обрывалась прямо перед стартом звука.
+  // Параллельная проверка зеркал обычно находит быстрое за 1–2 с, а этот
+  // таймаут — запасной, если проверка не сработала.
+  var STREAM_START_TIMEOUT = 7000;
   var STREAM_LOCAL_TIMEOUT = 8000;
   var STREAM_RESUME_TIMEOUT = 3000;
-  var STREAM_TOTAL_BUDGET = 14000;
-  var PLAY_GUARD_MS = 28000;
+  var STREAM_TOTAL_BUDGET = 24000;
+  var PLAY_GUARD_MS = 32000;
   // В фоне/на экране блокировки iOS даёт сети и таймерам меньше ресурсов:
   // не рубим первое зеркало через 4.5 с, иначе трек переключится, а звук
   // так и не начнётся до открытия приложения.
@@ -1689,7 +1726,7 @@
   // Одна попытка запуска потока. Возвращает промис, который всегда
   // разрешается статусом: playing | error | timeout | blocked | stale.
   // play() вызывается синхронно — это важно для пользовательского жеста на iOS.
-  function startStreamAttempt(a, url, track, token, resume, timeoutMs) {
+  function startStreamAttempt(a, url, track, token, resume, timeoutMs, box) {
     var t0 = Date.now();
     if (!resume) {
       a.dataset.videoId = track.youtube.id;
@@ -1758,6 +1795,9 @@
       cleanup();
       resolveFn({ status: status, ms: Date.now() - t0 });
     }
+    // Отмена попытки снаружи (например, когда проверка нашла более быстрое
+    // зеркало): снимаем таймер и слушатели, не помечая зеркало битым.
+    if (box) box.cancel = function () { finish('cancelled'); };
     function stale() { return token !== S.loadSeq; }
     function onPlaying() { finish(stale() ? 'stale' : 'playing'); }
     function onErr() { finish(stale() ? 'stale' : 'error'); }
@@ -1841,10 +1881,14 @@
 
     var currentSrc = a.getAttribute('src') || '';
     // Тот же трек уже загружен в элемент — продолжаем с места паузы,
-    // не перезагружая поток заново.
+    // не перезагружая поток заново. src может быть как исходным адресом
+    // зеркала, так и прямым videoplayback после редиректа.
     var tried0 = false;
     var same = a.dataset.videoId === track.youtube.id && currentSrc &&
-      urls.indexOf(currentSrc) >= 0 && a.dataset.failedUrl !== currentSrc &&
+      (urls.indexOf(currentSrc) >= 0 ||
+       (a.dataset.srcOrigin && urls.indexOf(a.dataset.srcOrigin) >= 0)) &&
+      a.dataset.failedUrl !== currentSrc &&
+      a.dataset.failedUrl !== a.dataset.srcOrigin &&
       a.readyState >= 1;
     // В режиме EQ громкостью управляет master-gain, в фоне — сам элемент.
     a.volume = S.bgMode ? S.volume : 1;
@@ -1858,7 +1902,7 @@
       if (token !== S.loadSeq || currentTrack() !== track || r0.status === 'stale') return;
       if (r0.status === 'playing') {
         markHostOk(currentSrc, r0.ms);
-        offlineScheduleForTrack(track, currentSrc);
+        offlineScheduleForTrack(track, a.dataset.srcOrigin || currentSrc);
         return;
       }
       if (r0.status === 'blocked') {
@@ -1871,46 +1915,149 @@
     }
 
     var pending = S.cloud ? orderCloudUrls(urls) : urls.slice();
-    var tried = {};
-    if (tried0 && currentSrc) tried[currentSrc] = 1;
-    var probeMap = null;
-    var probePromise = null;
+    var tried = {};        // испробованные исходные адреса зеркал
+    var triedSrc = {};     // испробованные фактические src (включая прямые URL)
+    if (tried0 && currentSrc) {
+      triedSrc[currentSrc] = 1;
+      var o0 = a.dataset.srcOrigin || (urls.indexOf(currentSrc) >= 0 ? currentSrc : '');
+      if (o0) { tried[o0] = 1; triedSrc[o0] = 1; }
+    }
     var deadline = Date.now() + budget;
     var lastStatus = '';
+    var probeMap = {};
+    var probeWait = null;
+    var deferred = [];     // прямые URL, которые стоит попробовать позже
 
-    // Пока пробуем первое зеркало, в фоне проверяем остальные. Если первое
-    // не сработает, следующей берём не «следующую по списку», а самую
-    // быструю из ответивших — переключение занимает меньше секунды.
-    if (S.cloud && urls.length > 1) {
-      probeMap = {};
-      probePromise = new Promise(function (resolve) {
-        setTimeout(function () {
-          if (token !== S.loadSeq || currentTrack() !== track) { resolve(probeMap); return; }
-          probeCloudHosts(pending.filter(function (u) { return !tried[u]; }), probeMap).then(resolve);
-        }, 400);
+    // Сразу запускаем параллельную проверку всех зеркал (лёгкий Range-
+    // запрос, обрывается после первых байт). В фоне не проверяем: там
+    // главное — не мешать уже идущей загрузке и не тратить сеть.
+    if (S.cloud && pending.length > 1 && !isPageHidden()) {
+      probeWait = new Promise(function (resolve) {
+        var done = false;
+        function win(u, r) { if (!done) { done = true; resolve({ url: u, res: r }); } }
+        probeCloudHosts(pending, probeMap, win).then(function () {
+          if (!done) { done = true; resolve(null); }
+        });
       });
+      probeWait.then(function () {}, function () {});
     }
 
-    for (var n = 0; n < pending.length; n++) {
+    function anyProbeOk() {
+      for (var k = 0; k < pending.length; k++) {
+        var p = probeMap[pending[k]];
+        if (p && p.ok) return true;
+      }
+      return false;
+    }
+
+    function offerDirect(orig, src) {
+      if (!src || src === orig || triedSrc[src]) return;
+      for (var i = 0; i < deferred.length; i++) {
+        if (deferred[i].src === src) return;
+      }
+      deferred.push({ orig: orig, src: src });
+    }
+
+    function sourceFor(orig) {
+      var p = probeMap[orig];
+      if (S.cloud && p && p.ok && p.url && !triedSrc[p.url]) return p.url;
+      return orig;
+    }
+
+    function takeNext() {
+      // Сначала — прямые URL, уже подтверждённые проверкой (например, тот же
+      // хост после таймаута медленного 302).
+      for (var d = 0; d < deferred.length; d++) {
+        var it = deferred[d];
+        if (triedSrc[it.src]) continue;
+        tried[it.orig] = 1;
+        triedSrc[it.src] = 1;
+        return { orig: it.orig, src: it.src };
+      }
+      for (var k = 0; k < pending.length + 1; k++) {
+        var orig = pickNextUrl(pending, tried, probeMap);
+        if (!orig) return null;
+        tried[orig] = 1;
+        var src = sourceFor(orig);
+        if (triedSrc[src] || triedSrc[orig]) continue;
+        triedSrc[src] = 1;
+        return { orig: orig, src: src };
+      }
+      return null;
+    }
+
+    // Одна попытка запуска; в облаке на переднем плане — с гонкой против
+    // проверки зеркал: как только проверка нашла быстрый рабочий URL,
+    // переключаемся на него, не дожидаясь таймаута (до 7 с) текущего.
+    async function runAttempt(pick, useProbe) {
+      var orig = pick.orig, src = pick.src;
+      a.dataset.srcOrigin = orig;
+      var box = {};
+      var startedAt = Date.now();
+      var att = startStreamAttempt(a, src, track, token, false, attemptTimeout, box);
+      if (!useProbe) return { res: await att, orig: orig, src: src };
+
+      var race = await new Promise(function (resolve) {
+        var settled = false;
+        function done(v) { if (!settled) { settled = true; resolve(v); } }
+        att.then(function (r) { done({ att: r }); });
+        probeWait.then(function (w) {
+          if (!w || !w.url) return;
+          var wOrig = w.url;
+          var wSrc = (w.res && w.res.url) || wOrig;
+          if (!wSrc || triedSrc[wSrc] || wSrc === src) return;
+          if (cloudHostOf(wOrig) === cloudHostOf(src)) {
+            // То же зеркало: не рвём уже идущую загрузку раньше времени,
+            // но запоминаем прямой URL на случай её неудачи.
+            offerDirect(wOrig, wSrc);
+            if (Date.now() - startedAt < 2500) return;
+          }
+          done({ probe: true, orig: wOrig, src: wSrc });
+        }, function () {});
+      });
+
+      if (race.att) return { res: race.att, orig: orig, src: src };
+      // Проверка нашла более быстрое зеркало — отменяем текущую попытку.
+      box.cancel();
+      await att;
+      if (!a.paused && a.currentTime > 0.05) {
+        // Первое зеркало всё же успело заиграть — оставляем его.
+        return { res: { status: 'playing', ms: Date.now() - startedAt }, orig: orig, src: src };
+      }
+      tried[race.orig] = 1;
+      triedSrc[race.src] = 1;
+      if (token !== S.loadSeq || currentTrack() !== track) {
+        return { res: { status: 'stale' }, orig: race.orig, src: race.src };
+      }
+      if (Date.now() > deadline) {
+        return { res: { status: 'timeout', ms: 0 }, orig: race.orig, src: race.src };
+      }
+      a.dataset.srcOrigin = race.orig;
+      var r2 = await startStreamAttempt(a, race.src, track, token, false, attemptTimeout);
+      return { res: r2, orig: race.orig, src: race.src };
+    }
+
+    var attempts = 0;
+    while (attempts < pending.length + 2) {
       if (token !== S.loadSeq || currentTrack() !== track) return;
       if (Date.now() > deadline) break;
-
-      if (n > 0 && probePromise) {
-        await Promise.race([probePromise, delay(1400)]);
+      if (attempts > 0 && probeWait && !anyProbeOk()) {
+        // Дадим недолго проверке шанс найти быстрое зеркало.
+        await Promise.race([probeWait, delay(1000)]);
         if (token !== S.loadSeq || currentTrack() !== track) return;
       }
-
-      var url = pickNextUrl(pending, tried, probeMap);
-      if (!url) break;
-      tried[url] = 1;
-
-      var res = await startStreamAttempt(a, url, track, token, false, attemptTimeout);
-      if (token !== S.loadSeq || currentTrack() !== track || res.status === 'stale') return;
+      var pick = takeNext();
+      if (!pick) break;
+      attempts++;
+      var useProbe = !!(probeWait && !anyProbeOk());
+      var run = await runAttempt(pick, useProbe);
+      var res = run.res;
+      if (token !== S.loadSeq || currentTrack() !== track || !res || res.status === 'stale') return;
 
       if (res.status === 'playing') {
         delete a.dataset.failedUrl;
-        markHostOk(url, res.ms);
-        offlineScheduleForTrack(track, url);
+        markHostOk(run.orig || run.src, res.ms);
+        offlineScheduleForTrack(track, run.orig || run.src);
         return;
       }
       if (res.status === 'blocked') {
@@ -1919,13 +2066,12 @@
         // сразу повторить тот же адрес.
         var be = new Error('autoplay blocked'); be.code = 'blocked'; throw be;
       }
-
-
+      if (res.status === 'cancelled') continue;
       lastStatus = res.status;
-      a.dataset.failedUrl = url;
-      markHostFail(url);
+      a.dataset.failedUrl = run.src;
+      markHostFail(run.src);
+      if (run.orig && run.orig !== run.src) markHostFail(run.orig);
       try { a.pause(); } catch (e) {}
-      if (Date.now() > deadline) break;
     }
 
     throw new Error(lastStatus === 'timeout' ? 'зеркала не ответили' : 'поток недоступен');
@@ -2122,6 +2268,15 @@
       showError('Долго не удаётся загрузить трек. Проверьте интернет и нажмите ▶, чтобы повторить.');
       updateUI();
     }, isPageHidden() ? PLAY_GUARD_MS_BG : PLAY_GUARD_MS);
+    // Если запуск затянулся, показываем, что плеер не завис: идёт перебор
+    // зеркал. Текст исчезнет, как только пойдёт звук.
+    var slowNote = setTimeout(function () {
+      if (token !== S.loadSeq || currentTrack() !== track) return;
+      if (isPageHidden() || S.streamState !== 'loading' || S.loadNote) return;
+      S.loadNote = 'зеркало отвечает медленно, пробую запасные…';
+      applyTrackMeta();
+      updateUI();
+    }, 3500);
     try {
       if (ctx) {
         await ctx.resume().catch(function () {});
@@ -2245,6 +2400,7 @@
       }
     } finally {
       clearTimeout(guard);
+      clearTimeout(slowNote);
       if (token === S.loadSeq) {
         S.starting = false;
         updateUI();
