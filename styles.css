@@ -279,11 +279,14 @@ button { cursor: pointer; touch-action: manipulation; }
   overflow: hidden; text-overflow: ellipsis;
 }
 .track-meta {
+  /* Строка состояния/времени под названием не показывается (есть спиннер
+     и время под полосой); оставляем её только для сообщений об ошибке. */
+  display: none;
   color: var(--muted); font-size: 11px; margin-top: 2px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .track-meta.loading { color: var(--accent-2); }
-.track-meta.error { color: var(--danger); }
+.track-meta.error { display: block; color: var(--danger); }
 
 input[type="range"] {
   -webkit-appearance: none; appearance: none;
@@ -310,7 +313,7 @@ input[type="range"]::-moz-range-thumb {
 }
 .out-time { color: var(--accent-2); }
 
-.player-bottom { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.player-bottom { display: flex; align-items: flex-start; gap: 14px; min-width: 0; }
 .transport { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; }
 .icon-btn {
   min-width: 36px; height: 36px; border-radius: 10px; border: 1px solid var(--line);
@@ -354,14 +357,15 @@ input[type="range"]::-moz-range-thumb {
 }
 
 .speed-control { flex: 1 1 auto; min-width: 110px; }
-.control-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 2px; }
+.control-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 2px; }
 .control-head label { color: var(--muted); font-size: 11px; }
 .control-head > span { font-variant-numeric: tabular-nums; font-size: 11px; color: var(--accent-2); }
 .control-head > .speed-val {
   appearance: none; -webkit-appearance: none; border: 0;
   font-family: inherit; font-variant-numeric: tabular-nums; font-weight: 600;
-  font-size: 15px; line-height: 1; color: var(--accent-2); background: #232733;
-  min-width: 58px; min-height: 34px; padding: 8px 11px; margin: -8px -6px -8px 0;
+  font-size: 12.5px; line-height: 1; color: var(--accent-2); background: #232733;
+  box-sizing: border-box;
+  width: 61px; height: 34px; padding: 0 8px; margin: 0 -6px 0 0;
   border-radius: 10px; display: inline-flex; align-items: center; justify-content: center;
   touch-action: manipulation; -webkit-tap-highlight-color: transparent;
   cursor: pointer;

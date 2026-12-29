@@ -24,7 +24,7 @@
   var HOST_KEY = 'pwa-eq-player-hosts';
   var HISTORY_MAX = 100;
   // Номер сборки этой версии app.js (должен совпадать с CACHE в sw.js).
-  var APP_BUILD = 42;
+  var APP_BUILD = 43;
 
   // iPhone/iPad: Web Audio приостанавливается, когда экран блокируется,
   // поэтому по умолчанию играем обычным <audio> (фон работает, EQ — нет).
@@ -3132,18 +3132,6 @@
     try { localStorage.setItem(HIST_KEY, JSON.stringify(S.history)); } catch (e) {}
   }
 
-  function fmtAgo(ts) {
-    if (!ts) return '';
-    var d = Date.now() - ts;
-    if (d < 60000) return 'только что';
-    if (d < 3600000) return Math.floor(d / 60000) + ' мин назад';
-    if (d < 86400000) return Math.floor(d / 3600000) + ' ч назад';
-    if (d < 2 * 86400000) return 'вчера';
-    try {
-      return new Date(ts).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' });
-    } catch (e) { return ''; }
-  }
-
   function addHistory(item) {
     if (!item || !item.id) return;
     var existing = null;
@@ -3240,8 +3228,6 @@
       var parts = [];
       if (h.channel) parts.push(h.channel);
       if (h.durationSec) parts.push(fmtTime(h.durationSec));
-      var ago = fmtAgo(h.playedAt);
-      if (ago) parts.push(ago);
       meta.textContent = parts.join(' · ');
       text.appendChild(title);
       text.appendChild(meta);
