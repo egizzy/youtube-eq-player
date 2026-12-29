@@ -107,10 +107,20 @@ button { cursor: pointer; touch-action: manipulation; }
   overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
 }
 .results li, .result-row {
-  display: flex; gap: 10px; align-items: center; padding: 8px 0;
-  border-top: 1px solid #23262e;
+  display: flex; gap: 10px; align-items: center; padding: 8px 6px; margin: 0 -6px;
+  border-top: 1px solid #23262e; border-radius: 10px;
 }
-.result-row.active .result-title { color: var(--accent-2); }
+.result-open {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px;
+  padding: 0; border: 0; background: transparent; color: var(--text);
+  text-align: left; border-radius: 8px;
+}
+/* Выбранный (играющий) трек — лёгкая подсветка строки. */
+.results li.active, .result-row.active, .hist-item.active {
+  background: rgba(255, 152, 0, .08);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.result-row.active .result-title, .results li.active .result-title { color: var(--accent-2); }
 .result-thumb {
   flex: 0 0 70px; width: 70px; height: 42px; border-radius: 8px; object-fit: cover;
   background: #242833;
@@ -233,8 +243,8 @@ button { cursor: pointer; touch-action: manipulation; }
 }
 .history-items .empty { color: var(--muted); font-size: 12px; padding: 14px 0; line-height: 1.45; }
 .hist-item {
-  display: flex; align-items: center; gap: 6px; padding: 7px 0;
-  border-top: 1px solid #23262e;
+  display: flex; align-items: center; gap: 6px; padding: 7px 6px; margin: 0 -6px;
+  border-top: 1px solid #23262e; border-radius: 10px;
 }
 .hist-open {
   flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px;

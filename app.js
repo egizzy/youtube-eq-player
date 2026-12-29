@@ -24,7 +24,7 @@
   var HOST_KEY = 'pwa-eq-player-hosts';
   var HISTORY_MAX = 100;
   // Номер сборки этой версии app.js (должен совпадать с CACHE в sw.js).
-  var APP_BUILD = 43;
+  var APP_BUILD = 44;
 
   // iPhone/iPad: Web Audio приостанавливается, когда экран блокируется,
   // поэтому по умолчанию играем обычным <audio> (фон работает, EQ — нет).
@@ -2578,7 +2578,7 @@
     renderTrackInfo();
     renderQueue();
     renderHistory();
-    markJamActive();
+    markActiveRows();
     updateUI();
     updateMediaSession();
     if (autoplay) play();
@@ -3686,27 +3686,40 @@
     }
   }
 
-  function markJamActive() {
+  // Подсветка выбранного (играющего) трека во всех списках: поиск, джем, история.
+  function markActiveRows() {
     updateJamButtons();
-    if (!els.jamItems) return;
     var cur = currentTrack();
     var id = cur && cur.youtube ? cur.youtube.id : '';
-    Array.prototype.forEach.call(els.jamItems.querySelectorAll('.result-row'), function (r) {
-      r.classList.toggle('active', !!id && r.getAttribute('data-id') === id);
-    });
+    if (els.jamItems) {
+      Array.prototype.forEach.call(els.jamItems.querySelectorAll('.result-row'), function (r) {
+        r.classList.toggle('active', !!id && r.getAttribute('data-id') === id);
+      });
+    }
+    if (els.results) {
+      Array.prototype.forEach.call(els.results.querySelectorAll('li[data-id]'), function (r) {
+        r.classList.toggle('active', !!id && r.getAttribute('data-id') === id);
+      });
+    }
   }
 
   function jamRow(item) {
     var row = document.createElement('div');
     row.className = 'result-row';
     row.setAttribute('data-id', item.id);
+    var open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'result-open';
+    open.title = 'Слушать: ' + (item.title || 'Без названия');
+    open.setAttribute('aria-label', 'Слушать: ' + (item.title || 'Без названия'));
+    open.addEventListener('click', function () { playJamItem(item); });
     var img = document.createElement('img');
     img.className = 'result-thumb';
     img.alt = '';
     img.loading = 'lazy';
     img.src = item.thumbnail || 'https://i.ytimg.com/vi/' + item.id + '/mqdefault.jpg';
     img.onerror = function () { img.style.visibility = 'hidden'; };
-    row.appendChild(img);
+    open.appendChild(img);
 
     var body = document.createElement('div');
     body.className = 'result-body';
@@ -3723,17 +3736,11 @@
     ].filter(Boolean).join(' · ');
     body.appendChild(title);
     body.appendChild(meta);
-    row.appendChild(body);
+    open.appendChild(body);
+    row.appendChild(open);
 
     var actions = document.createElement('div');
     actions.className = 'result-actions';
-    var play = document.createElement('button');
-    play.type = 'button';
-    play.textContent = '▶';
-    play.title = 'Слушать';
-    play.setAttribute('aria-label', 'Слушать');
-    play.addEventListener('click', function () { playJamItem(item); });
-    actions.appendChild(play);
     actions.appendChild(dlButton(item, 'dl'));
     row.appendChild(actions);
     return row;
@@ -3794,7 +3801,7 @@
       els.jamItems.appendChild(jamRow(item));
     });
     updateDownloadUI();
-    markJamActive();
+    markActiveRows();
     els.jamItems.scrollTop = keepScroll;
   }
 
@@ -3975,11 +3982,19 @@
     els.results.innerHTML = '';
     S.results.forEach(function (item) {
       var li = document.createElement('li');
+      li.setAttribute('data-id', item.id);
+      // Вся строка трека (кроме кнопки загрузки) запускает воспроизведение.
+      var open = document.createElement('button');
+      open.type = 'button';
+      open.className = 'result-open';
+      open.title = 'Слушать: ' + item.title;
+      open.setAttribute('aria-label', 'Слушать: ' + item.title);
+      open.addEventListener('click', function () { playResult(item); });
       var img = document.createElement('img');
       img.className = 'result-thumb';
       img.alt = '';
       img.src = item.thumbnail || 'https://i.ytimg.com/vi/' + item.id + '/mqdefault.jpg';
-      li.appendChild(img);
+      open.appendChild(img);
 
       var body = document.createElement('div');
       body.className = 'result-body';
@@ -3994,22 +4009,17 @@
         (item.region ? ' · регион' : '');
       body.appendChild(title);
       body.appendChild(meta);
-      li.appendChild(body);
+      open.appendChild(body);
+      li.appendChild(open);
 
       var actions = document.createElement('div');
       actions.className = 'result-actions';
-      var play = document.createElement('button');
-      play.type = 'button';
-      play.textContent = '▶';
-      play.title = 'Слушать';
-      play.setAttribute('aria-label', 'Слушать');
-      play.addEventListener('click', function () { playResult(item); });
-      actions.appendChild(play);
       actions.appendChild(dlButton(item, 'dl'));
       li.appendChild(actions);
       els.results.appendChild(li);
     });
     updateDownloadUI();
+    markActiveRows();
     if (S.results.length && els.queueAllBtn) els.queueAllBtn.classList.remove('hidden');
   }
 
