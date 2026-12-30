@@ -24,7 +24,7 @@
   var HOST_KEY = 'pwa-eq-player-hosts';
   var HISTORY_MAX = 100;
   // Номер сборки этой версии app.js (должен совпадать с CACHE в sw.js).
-  var APP_BUILD = 45;
+  var APP_BUILD = 46;
 
   // iPhone/iPad: Web Audio приостанавливается, когда экран блокируется,
   // поэтому по умолчанию играем обычным <audio> (фон работает, EQ — нет).
@@ -720,6 +720,9 @@
             updateUI(); updateMediaSession();
           }
         } else if (st === 'active') {
+          // Сначала сверяемся с самим <audio>: возможно, iOS уже сама
+          // продолжила воспроизведение (нативное управление без Media Session).
+          syncStreamFromAudio();
           if (S.interrupted || S.autoPaused) {
             // Сессия вернулась после звонка/прерывания: продолжаем сами,
             // если пользователь не ставил паузу вручную.
@@ -937,6 +940,7 @@
       S.manualPause = false;
       S.autoPaused = false;
       S.interrupted = false;
+      S.wantPlay = true;
       S.playing = true;
       S.streamState = 'playing';
       S.loadNote = '';
@@ -969,7 +973,12 @@
       // наушники или системное прерывание). Смотрим только на реально
       // игравший поток: пауза во время загрузки/склейки — не конец трека.
       var wasActive = S.streamState === 'playing' || S.streamState === 'buffering';
-      if (!wasActive) return;
+      if (!wasActive) {
+        // Прерывание уже перевело состояние в 'paused' — обновляем статус
+        // в Пункте управления по факту остановки элемента.
+        if (isInterrupted()) updateMediaSession();
+        return;
+      }
       // В самом конце это окончание трека — сразу передаём эстафету
       // следующему, не дожидаясь таймера (в фоне он спит).
       if (!isInterrupted() &&
@@ -1041,7 +1050,10 @@
       try { a.dataset.failedUrl = a.getAttribute('src') || a.dataset.srcOrigin || ''; } catch (e) {}
       S.playing = false;
       S.autoPaused = false;
-      S.wantPlay = false;
+      // Если обрыв случился в фоне (например, не удалось продолжить поток
+      // после паузы), при возврате в приложение сами перезапустим трек
+      // с сохранённого места — из кэша или со свежего зеркала.
+      S.wantPlay = isPageHidden();
       S.streamState = 'error';
       showError('Поток прервался. Нажмите ▶, чтобы повторить.');
       updateUI();
@@ -2569,6 +2581,54 @@
     }
   }
 
+  // Сверяет состояние плеера с реальным состоянием <audio>. Нужно после
+  // возврата из фона/с экрана блокировки: пока страница спала, iOS могла сама
+  // поставить трек на паузу (кнопка на наушниках) или, наоборот, сама
+  // продолжить его — без наших обработчиков событий.
+  function syncStreamFromAudio() {
+    if (!S.streamMode || !S.audio) return false;
+    var a = S.audio;
+    var t = currentTrack();
+    var id = t && t.youtube && t.youtube.id;
+    if (!id || a.dataset.videoId !== id) return false;
+    // Элемент реально играет — принимаем это состояние, даже если событие
+    // 'playing' потерялось, пока страница была заморожена.
+    if (!a.paused && !a.ended) {
+      if (S.playing && S.streamState === 'playing' && !S.manualPause && S.wantPlay) return false;
+      S.starting = false;
+      S.playing = true;
+      S.streamState = 'playing';
+      S.loadNote = '';
+      S.manualPause = false;
+      S.autoPaused = false;
+      S.interrupted = false;
+      S.wantPlay = true;
+      setStreamRate(sourceRate());
+      applyTrackMeta();
+      return true;
+    }
+    // Идёт запуск — не вмешиваемся: play() сам разберётся с таймаутами.
+    if (S.starting) return false;
+    // Элемент стоит на паузе, а в состоянии всё ещё «играет» — значит,
+    // паузу нажали, пока страница спала, и событие 'pause' не обработалось.
+    if (S.playing || S.streamState === 'playing' || S.streamState === 'buffering') {
+      S.playing = false;
+      S.streamState = 'paused';
+      S.offset = a.currentTime || 0;
+      if (isInterrupted()) {
+        // Прерывание (звонок, Siri): после него продолжим сами.
+        S.autoPaused = true;
+      } else {
+        S.autoPaused = false;
+        S.manualPause = true;
+        S.wantPlay = false;
+      }
+      applyTrackMeta();
+      return true;
+    }
+    return false;
+  }
+
   // Страховка для фона: если запуск трека не удался, пока экран был
   // заблокирован/приложение свёрнуто (iOS не дал play() или не хватило
   // времени), при возврате в приложение продолжаем с того же трека.
@@ -2590,37 +2650,6 @@
     }
     // nativeResume: если в элементе уже лежит этот же трек (в т.ч. blob из
     // кэша), продолжаем его без пересоздания src; иначе обычный запуск.
-    play({ nativeResume: true });
-  }
-
-  // Обработчик системной кнопки Play (наушники, экран блокировки, Пункт
-  // управления). Вызывается из Media Session; должен быть максимально
-  // синхронным, чтобы успеть вызвать audio.play() до того, как iOS успеет
-  // заморозить фоновую вкладку.
-  function mediaPlay() {
-    S.manualPause = false;
-    S.autoPaused = false;
-    S.interrupted = false;
-    S.wantPlay = true;
-    initAudioSession();
-    if (S.starting) { updateMediaSession(); return; }
-    // Состояние могло «залипнуть» как playing, хотя элемент уже стоит.
-    if (S.streamMode && S.audio && S.audio.paused && !S.audio.ended && S.playing) {
-      S.playing = false;
-      S.streamState = 'paused';
-    }
-    if (S.playing) { updateUI(); updateMediaSession(); return; }
-    if (!currentTrack()) return;
-    if (!S.streamMode) {
-      // Трек остановлен или очередь закончилась — запускаем заново.
-      play();
-      return;
-    }
-    // Если поток уже доиграл до конца (а следующий не запустился), начинаем
-    // текущий трек с начала, а не с последней секунды.
-    if (S.audio && S.audio.ended) S.offset = 0;
-    // Сначала пробуем продолжить уже загруженный элемент с места паузы:
-    // для кэшированного blob и для живого сетевого потока это мгновенно.
     play({ nativeResume: true });
   }
 
@@ -4682,10 +4711,15 @@
               { src: t.youtube.thumbnail, sizes: '512x512', type: 'image/jpeg' }
             ] : []
       });
-      // Пока грузим/возобновляем по команде Play, не показываем «пауза»:
-      // иначе iOS может убрать плеер из Пункта управления.
-      navigator.mediaSession.playbackState =
-        (S.playing || S.starting || (S.wantPlay && S.streamState === 'loading')) ? 'playing' : 'paused';
+      // Статус в Пункте управления должен совпадать с реальным <audio>:
+      // play/pause в фоне iOS выполняет сама, без наших обработчиков.
+      var msPlaying = S.playing;
+      if (S.streamMode && S.audio) {
+        msPlaying = !S.audio.paused && !S.audio.ended;
+      } else if (S.starting || (S.wantPlay && S.streamState === 'loading')) {
+        msPlaying = true;
+      }
+      navigator.mediaSession.playbackState = msPlaying ? 'playing' : 'paused';
       // На iOS обработчики надёжно подхватываются, когда аудиосессия уже
       // активна (трек играет), поэтому обновляем их при каждой смене трека
       // и статуса, а не только один раз при загрузке страницы.
@@ -4699,8 +4733,13 @@
     function bind(action, handler) {
       try { navigator.mediaSession.setActionHandler(action, handler); } catch (e) {}
     }
-    bind('play', mediaPlay);
-    bind('pause', pause);
+    // ВАЖНО: play/pause здесь намеренно НЕ перехватываем. Если назначить на
+    // них свои обработчики, iOS перестаёт управлять <audio> сама: после
+    // паузы в фоне (наушники/экран блокировки) страница засыпает, и нажатие
+    // Play не возобновляет звук, а карточка плеера может пропасть. Без
+    // обработчиков система сама ставит элемент на паузу и сама продолжает
+    // его с того же места — даже если JS приложения заморожен. Наши события
+    // 'pause'/'playing' и syncStreamFromAudio() затем синхронизируют интерфейс.
     bind('stop', stop);
     bind('previoustrack', function () { stepTrack(-1); });
     bind('nexttrack', function () { stepTrack(1); });
@@ -4855,6 +4894,7 @@
     setupMediaSession();
     if (S.ctx && S.ctx.state !== 'running') S.ctx.resume().catch(function () {});
     offlineWarmMem();
+    syncStreamFromAudio();
     resumeWantedPlayback();
     updateUI();
     updateMediaSession();
@@ -4870,6 +4910,7 @@
     initAudioSession();
     setupMediaSession();
     if (isPageHidden()) return;
+    syncStreamFromAudio();
     resumeWantedPlayback();
     updateUI();
     updateMediaSession();
@@ -4877,8 +4918,10 @@
   window.addEventListener('focus', function () {
     setupMediaSession();
     if (isPageHidden()) return;
+    syncStreamFromAudio();
     if (!S.playing) resumeWantedPlayback();
     updateUI();
+    updateMediaSession();
   });
 
   if (els.helpBtn && els.helpBox) {
@@ -4993,7 +5036,9 @@
 
   loadSettings();
   loadHostHealth();
-  if (location.hash === '#debug') { window.__S = S; window.__offlineMem = offlineMem; }
+  if (location.hash === '#debug') {
+    window.__S = S; window.__offlineMem = offlineMem; window.__syncStream = syncStreamFromAudio;
+  }
   document.body.classList.toggle('ios', IS_IOS);
   loadHistory();
   buildBands();
